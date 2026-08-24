@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = ["crates/hacky-core", "crates/hacky-cli", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/HackyThings/hacky-recorder"
+rust-version = "1.85"
+
+[workspace.dependencies]
+hacky-core = { path = "crates/hacky-core" }
+
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive"] }
+hound = "3.5"
+# Pinned to the 0.16 line deliberately. Rubato 5.x moved to an external buffer
+# adapter crate, which buys nothing for a one-shot fixed-ratio mono conversion.
+rubato = "0.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wasapi = "0.24"
+whisper-rs = "0.16"
+windows = "0.62"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

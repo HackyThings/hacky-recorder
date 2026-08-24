@@ -1,0 +1,42 @@
+# Rust
+/target
+**/target
+
+# Node / Vite
+node_modules
+dist
+.vite
+
+# Model weights are large and are downloaded on first run
+models/
+*.bin
+*.gguf
+
+# Recordings and transcripts never belong in the repo
+recordings/
+*.wav
+*.mp3
+*.flac
+*.mkv
+*.srt
+transcripts/
+
+# Logs record device names and local paths, so they stay local
+logs/
+*.log
+
+# Local configuration. Holds machine-specific device names and output paths, so it
+# stays out of the repo. config.example.toml is the committed template.
+config.toml
+*.local.toml
+
+# Claude Code tooling stays local. It is a working setup, not part of the project, and
+# publishing it would disclose how this machine is configured to no reader's benefit.
+.claude/
+Launch-Claude.bat
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

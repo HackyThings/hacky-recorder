@@ -1,0 +1,26 @@
+[package]
+name = "hacky-cli"
+description = "Command line front end for hacky-recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hacky-recorder"
+path = "src/main.rs"
+
+[features]
+default = []
+transcribe = ["hacky-core/transcribe"]
+vulkan = ["hacky-core/vulkan"]
+cuda = ["hacky-core/cuda"]
+
+[dependencies]
+hacky-core.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,46 @@
+# hacky-recorder local configuration template.
+#
+# NOT WIRED UP YET. Nothing in the workspace reads this file: there is no TOML
+# dependency and no loader. It is the shape a settings file would take, kept here so
+# the design is written down, not a file you can create and have take effect. Configure
+# runs with command line flags, or with the fields in the desktop window.
+#
+# When a loader does exist, the copy is meant to be called `config.toml`, which is
+# gitignored because audio endpoint names and output paths tend to carry machine and
+# account names. Everything here would be optional; anything left unset chosen at
+# runtime, and the command line always winning over the file.
+
+[session]
+# Where finished recordings and transcripts are written. Relative paths resolve
+# against the working directory.
+output_dir = "recordings"
+
+# Prefix for generated file names. The track name and a timestamp are appended.
+# session_prefix = "session"
+
+[tracks.mic]
+# The input endpoint. `device` matches against the endpoint's friendly name; a partial,
+# case-insensitive match is enough. Leave it unset to use the system default.
+# device = "Your Microphone"
+name = "Track 1"
+
+[tracks.loopback]
+# The playback endpoint to capture via loopback. This must be the endpoint the audio
+# is actually rendering to, and headphones are recommended so the rendered signal does
+# not bleed into the microphone track.
+# device = "Your Headphones"
+name = "Track 2"
+
+[transcribe]
+# Path to a whisper.cpp GGML model. Downloaded on first run when absent.
+model_path = "models/ggml-large-v3.bin"
+
+# Language hint. "auto" detects, an ISO code such as "en" skips detection.
+language = "en"
+
+# Join consecutive segments from the same track when the gap is under this many
+# seconds. Keeps a long unbroken stretch from being chopped into a dozen fragments.
+coalesce_gap_secs = 1.5
+
+# Output formats to write alongside the audio: "markdown", "srt", "json".
+formats = ["markdown"]

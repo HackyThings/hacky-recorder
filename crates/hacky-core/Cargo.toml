@@ -1,0 +1,39 @@
+[package]
+name = "hacky-core"
+description = "Multi-track WASAPI capture and local speech-to-text for hacky-recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Local speech-to-text via whisper.cpp. Off by default so CI and contributors
+# without a GPU SDK installed can still build and test the capture side.
+transcribe = ["dep:whisper-rs"]
+# GPU backends. Vulkan uses the installed graphics driver; CUDA needs the toolkit.
+vulkan = ["whisper-rs?/vulkan"]
+cuda = ["whisper-rs?/cuda"]
+
+[dependencies]
+chrono.workspace = true
+hound.workspace = true
+rubato.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+whisper-rs = { workspace = true, optional = true }
+
+# Capture is Windows-only. The timeline and merge logic deliberately are not,
+# so their tests run on any host.
+[target.'cfg(windows)'.dependencies]
+wasapi.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }

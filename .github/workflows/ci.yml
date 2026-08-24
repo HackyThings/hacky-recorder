@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    # Capture is WASAPI, so the real target is Windows. The platform-free modules
+    # (timeline, merge, monitor, resample, writer) are what the tests actually exercise,
+    # and they need neither a sound card nor a GPU.
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # The desktop app is excluded on purpose. Building it needs the node toolchain and
+      # Tauri's system dependencies, and everything worth testing lives in hacky-core.
+      - name: Clippy
+        run: cargo clippy -p hacky-core -p hacky-cli --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test -p hacky-core -p hacky-cli
+
+      # Transcription is also excluded: it compiles whisper.cpp and wants libclang, Ninja
+      # and a GPU SDK, none of which belongs in a fast pull request check.

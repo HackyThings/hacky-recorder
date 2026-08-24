@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>hacky-recorder</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <div class="bar-left">
+        <button id="record" class="primary">Record</button>
+        <span id="elapsed" class="elapsed">00:00</span>
+        <span id="status" class="status"></span>
+      </div>
+      <div class="bar-right">
+        <label class="toggle">
+          <input type="checkbox" id="live" checked />
+          <span>Live transcript</span>
+        </label>
+        <label class="field">
+          <span>Output</span>
+          <input type="text" id="output-dir" value="recordings" spellcheck="false" />
+        </label>
+      </div>
+    </header>
+
+    <main class="panes">
+      <section class="pane tracks-pane">
+        <div class="pane-head">
+          <h2>Tracks</h2>
+          <button id="add-track">Add track</button>
+        </div>
+        <div id="tracks" class="tracks"></div>
+        <p class="hint">
+          Wear headphones. Through speakers, anything playing is picked up by your
+          microphone as well and ends up on more than one track.
+        </p>
+      </section>
+
+      <section class="pane transcript-pane">
+        <div class="pane-head">
+          <h2>Transcript</h2>
+          <div class="pane-actions">
+            <button id="reset" disabled>Reset</button>
+            <button id="retranscribe" disabled>Re-transcribe in full</button>
+          </div>
+        </div>
+        <div id="transcript" class="transcript">
+          <p class="empty">Nothing yet.</p>
+        </div>
+      </section>
+    </main>
+
+    <template id="track-template">
+      <div class="track">
+        <div class="track-controls">
+          <input class="track-name" type="text" placeholder="Track name" spellcheck="false" />
+          <select class="track-device"></select>
+          <button class="remove" title="Remove this track">&times;</button>
+        </div>
+        <canvas class="waveform" height="64"></canvas>
+      </div>
+    </template>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

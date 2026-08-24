@@ -1,0 +1,30 @@
+[package]
+name = "hacky-recorder-app"
+description = "Desktop front end for hacky-recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "hacky_recorder_app"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+default = []
+transcribe = ["hacky-core/transcribe"]
+vulkan = ["hacky-core/vulkan"]
+cuda = ["hacky-core/cuda"]
+
+[dependencies]
+hacky-core.workspace = true
+
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tracing.workspace = true
