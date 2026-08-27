@@ -14,11 +14,11 @@
 //! and how much audio is handed over at a time.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
@@ -64,7 +64,20 @@ pub struct TranscribeOptions {
     /// How hard the live pass works per window. Ignored by the batch pass, which is
     /// always as accurate as it can be.
     pub live_quality: LiveQuality,
+    /// How many tracks the batch pass decodes at once. See
+    /// [`Transcriber::transcribe_tracks`] for why more than one helps on a GPU.
+    pub parallel_tracks: usize,
 }
+
+/// Tracks decoded at once by default.
+///
+/// The decoder is where a batch pass spends its time, and it is latency-bound: one token
+/// at a time, each a small graph that leaves most of a GPU idle. A second decode state
+/// fills those gaps with another track's tokens. Measured on a real two track session
+/// of twenty minutes with large-v3 on Vulkan, one worker took 94 s and two took 68 s,
+/// with the same words out of both. Sessions rarely have a third track with much on
+/// it, so two is where the gain is.
+pub const DEFAULT_PARALLEL_TRACKS: usize = 2;
 
 /// What the live pass trades away to stay live.
 ///
@@ -94,6 +107,7 @@ impl Default for TranscribeOptions {
             use_gpu: true,
             flash_attn: true,
             live_quality: LiveQuality::default(),
+            parallel_tracks: DEFAULT_PARALLEL_TRACKS,
         }
     }
 }
@@ -103,7 +117,12 @@ impl Default for TranscribeOptions {
 /// The decode state is held here too. Whisper allocates several hundred megabytes of KV
 /// cache and compute buffers when a state is created, and the live pass calls this every
 /// few seconds, so creating one per window was pure overhead.
+///
+/// The context the state was created from is kept as well, because the batch pass
+/// creates a state per track off it, several at a time. The model weights are shared;
+/// only the per-decode buffers are duplicated.
 pub struct Transcriber {
+    context: WhisperContext,
     state: WhisperState,
     options: TranscribeOptions,
 }
@@ -118,6 +137,7 @@ impl Transcriber {
             )));
         }
 
+        let started = Instant::now();
         let mut params = WhisperContextParameters::default();
         params.use_gpu(options.use_gpu);
         params.flash_attn(options.flash_attn);
@@ -128,14 +148,31 @@ impl Transcriber {
             .create_state()
             .map_err(|e| Error::Transcribe(format!("failed to create state: {e}")))?;
 
+        // The load is a fixed cost paid before any audio is touched — seconds for the
+        // batch model from a warm cache, longer from a cold disk — so it is worth being
+        // able to see it next to the time the pass itself took.
         tracing::info!(
             model = %options.model_path.display(),
             gpu = options.use_gpu,
             flash_attn = options.flash_attn,
+            load_secs = started.elapsed().as_secs_f64(),
             "transcription model loaded"
         );
 
-        Ok(Self { state, options })
+        Ok(Self {
+            context,
+            state,
+            options,
+        })
+    }
+
+    /// The model this was loaded from.
+    pub fn model_path(&self) -> &Path {
+        &self.options.model_path
+    }
+
+    fn threads(&self) -> i32 {
+        self.options.threads.unwrap_or_else(default_threads)
     }
 
     /// Transcribe mono audio at [`crate::TARGET_SAMPLE_RATE`] at full quality.
@@ -143,7 +180,15 @@ impl Transcriber {
     /// `offset_secs` is added to every timestamp, so a caller transcribing a window out
     /// of the middle of a track still gets timestamps on the session clock.
     pub fn transcribe(&mut self, samples: &[f32], offset_secs: f64) -> Result<Vec<Segment>> {
-        self.run(samples, offset_secs, false)
+        let threads = self.threads();
+        decode(
+            &mut self.state,
+            &self.options,
+            threads,
+            samples,
+            offset_secs,
+            false,
+        )
     }
 
     /// Transcribe a short window for the live preview.
@@ -159,144 +204,388 @@ impl Transcriber {
     /// temperature fallback is off. Under the default [`LiveQuality::Accurate`] neither
     /// shortcut is taken, because on a GPU the speed they buy is not needed.
     pub fn transcribe_window(&mut self, samples: &[f32], offset_secs: f64) -> Result<Vec<Segment>> {
-        self.run(samples, offset_secs, true)
+        let threads = self.threads();
+        decode(
+            &mut self.state,
+            &self.options,
+            threads,
+            samples,
+            offset_secs,
+            true,
+        )
+    }
+}
+
+/// One `whisper_full` call over `samples`, on whichever decode state the caller owns.
+///
+/// A free function rather than a method so the batch pass can drive several states at
+/// once without any of them needing the whole [`Transcriber`].
+fn decode(
+    state: &mut WhisperState,
+    options: &TranscribeOptions,
+    threads: i32,
+    samples: &[f32],
+    offset_secs: f64,
+    low_latency: bool,
+) -> Result<Vec<Segment>> {
+    if samples.is_empty() {
+        return Ok(Vec::new());
     }
 
-    fn run(
-        &mut self,
-        samples: &[f32],
-        offset_secs: f64,
-        low_latency: bool,
-    ) -> Result<Vec<Segment>> {
-        if samples.is_empty() {
-            return Ok(Vec::new());
+    // Beam search is meaningfully more accurate on hard audio than taking the greedy
+    // token at every step. The batch pass runs offline well faster than real time and
+    // has always been able to afford it; the live pass turns out to be able to afford
+    // it too, finishing a three second window in about thirty milliseconds on a GPU.
+    // Greedy is kept for the machines where that is not true.
+    let cheap = low_latency && options.live_quality == LiveQuality::Fast;
+    let strategy = if cheap {
+        SamplingStrategy::Greedy { best_of: 1 }
+    } else {
+        SamplingStrategy::BeamSearch {
+            beam_size: 5,
+            patience: -1.0,
+        }
+    };
+    let mut params = FullParams::new(strategy);
+    if let Some(language) = options.language.as_deref() {
+        params.set_language(Some(language));
+    }
+    params.set_n_threads(threads);
+    params.set_translate(false);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+
+    if low_latency {
+        params.set_single_segment(true);
+        // Each window is decoded on its own, without the previous window's tokens as a
+        // prompt. Carrying them sounds like it should help continuity, and it is what
+        // makes the batch pass good, but across short windows it makes the model
+        // repeat the prompt back: "consecutive windows consecutive windows". Losing a
+        // little continuity is the better trade for a preview.
+        params.set_no_context(true);
+
+        if cheap {
+            // Whisper pads every request to a 30 second window internally, so scaling
+            // the context down to the audio that actually exists is most of where the
+            // speed comes from. It is also the single largest quality loss on this
+            // path, which is why it is no longer the default.
+            params.set_audio_ctx(audio_ctx_for(samples.len()));
+            params.set_temperature_inc(0.0);
+        } else {
+            // Full encoder context, and a temperature fallback so a window the model
+            // decodes badly is retried rather than emitted as whatever came out.
+            params.set_temperature_inc(0.2);
+            // Blank and non-speech tokens are where the hallucinated "(upbeat music)"
+            // and subtitle-credit artefacts come from, and short windows over a track
+            // that is mostly quiet invite exactly that.
+            params.set_suppress_blank(true);
+            params.set_suppress_nst(true);
+        }
+    }
+
+    state
+        .full(params, samples)
+        .map_err(|e| Error::Transcribe(format!("transcription failed: {e}")))?;
+
+    let count = state.full_n_segments();
+    let mut segments = Vec::with_capacity(count.max(0) as usize);
+
+    for index in 0..count {
+        let Some(segment) = state.get_segment(index) else {
+            continue;
+        };
+        let text = segment
+            .to_str_lossy()
+            .map_err(|e| Error::Transcribe(format!("bad segment text: {e}")))?
+            .trim()
+            .to_string();
+        if !is_real_speech(&text) {
+            continue;
+        }
+        segments.push(Segment {
+            start_secs: segment.start_timestamp() as f64 / CENTISECONDS + offset_secs,
+            end_secs: segment.end_timestamp() as f64 / CENTISECONDS + offset_secs,
+            text,
+        });
+    }
+
+    Ok(segments)
+}
+
+/// One track's audio, handed to the batch pass. Mono at [`crate::TARGET_SAMPLE_RATE`].
+#[derive(Debug, Clone, Copy)]
+pub struct TrackAudio<'a> {
+    pub name: &'a str,
+    pub samples: &'a [f32],
+}
+
+/// How far a batch pass has got. Reported once before any audio is decoded, then after
+/// every region of speech a worker finishes, then once more as each track completes.
+///
+/// Progress is measured in seconds of speech rather than in tracks or regions, because
+/// that is what the decoder's time is proportional to. A track that is mostly silent
+/// is cheap, and a bar that counted it as a whole track would jump.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchProgress {
+    /// The track the report is about.
+    pub track: String,
+    /// Seconds of speech decoded so far, over every track.
+    pub done_secs: f64,
+    /// Seconds of speech in the whole pass.
+    pub total_secs: f64,
+    /// Tracks finished so far.
+    pub tracks_done: usize,
+    pub track_count: usize,
+}
+
+impl BatchProgress {
+    /// Completion as a fraction from 0 to 1.
+    pub fn fraction(&self) -> f64 {
+        if self.total_secs <= 0.0 {
+            1.0
+        } else {
+            (self.done_secs / self.total_secs).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Something to tell about batch progress. Called from whichever thread made the
+/// progress, so it has to be shareable between them.
+pub type ProgressSink<'a> = &'a (dyn Fn(BatchProgress) + Sync);
+
+impl Transcriber {
+    /// Transcribe a whole track in one pass. This is the authoritative result.
+    pub fn transcribe_track(&self, speaker: &str, samples: &[f32]) -> Result<TrackTranscript> {
+        let track = TrackAudio {
+            name: speaker,
+            samples,
+        };
+        self.transcribe_tracks(&[track], &|_| {})?
+            .pop()
+            .ok_or_else(|| Error::Transcribe("no transcript came back".into()))
+    }
+
+    /// Transcribe every track in full, several at a time, reporting progress as it goes.
+    ///
+    /// Tracks come back in the order they were given. A track with no speech on it costs
+    /// nothing and comes back empty: Whisper produces something when handed silence, so
+    /// silence is never offered to it. This is common in practice — an endpoint that
+    /// stayed quiet, or a loopback endpoint nothing was routed through.
+    ///
+    /// Up to [`TranscribeOptions::parallel_tracks`] tracks are decoded at once, each on
+    /// a decode state of its own created from the shared model. This is worth doing
+    /// because a batch pass on a GPU is bound by the decoder, which produces one token
+    /// at a time through a graph small enough to leave the device mostly idle between
+    /// launches. A second state's tokens fill those gaps. The encoder, by contrast, is
+    /// one large graph that already saturates the GPU, so the gain comes almost
+    /// entirely from the decoders overlapping. Whisper's own `whisper_full_parallel`
+    /// splits a single track into chunks instead, and is documented to cost accuracy
+    /// at the chunk boundaries; decoding whole tracks in parallel keeps each track's
+    /// context intact.
+    ///
+    /// The words that come out do not depend on the worker count or on the order the
+    /// tracks are given in. That was checked, not assumed: see the note on states in
+    /// the body.
+    pub fn transcribe_tracks(
+        &self,
+        tracks: &[TrackAudio<'_>],
+        on_progress: ProgressSink<'_>,
+    ) -> Result<Vec<TrackTranscript>> {
+        let started = Instant::now();
+        let rate = crate::TARGET_SAMPLE_RATE as f64;
+
+        // Every track is scanned before any is decoded, so the total is known from the
+        // first report and the bar never has to guess how much is left.
+        let regions: Vec<Vec<(usize, usize)>> = tracks
+            .iter()
+            .map(|track| crate::live::speech_regions(track.samples, crate::TARGET_SAMPLE_RATE))
+            .collect();
+        let to_do: Vec<usize> = (0..tracks.len())
+            .filter(|index| !regions[*index].is_empty())
+            .collect();
+        for (index, track) in tracks.iter().enumerate() {
+            if regions[index].is_empty() {
+                tracing::info!(
+                    speaker = track.name,
+                    "track is silent, skipping transcription"
+                );
+            }
+        }
+        let total_secs: f64 = regions
+            .iter()
+            .flatten()
+            .map(|(start, end)| (end - start) as f64 / rate)
+            .sum();
+
+        let workers = self.options.parallel_tracks.clamp(1, to_do.len().max(1));
+        // Every worker gets the full thread count rather than a share of it. The
+        // threads only run the mel stage and whatever the backend leaves on the CPU,
+        // which is a sliver of the pass, and a worker configured differently from the
+        // sequential pass would be a worker that could decode differently from it. The
+        // transcript should not depend on how many tracks were decoded at once.
+        let threads = self.threads();
+
+        let tally = Mutex::new(Tally::default());
+        let report = |track: &str, done_delta: f64, finished: bool| {
+            let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+            tally.done_secs += done_delta;
+            if finished {
+                tally.tracks_done += 1;
+            }
+            on_progress(BatchProgress {
+                track: track.to_string(),
+                done_secs: tally.done_secs,
+                total_secs,
+                tracks_done: tally.tracks_done,
+                track_count: tracks.len(),
+            });
+        };
+        if let Some(first) = to_do.first() {
+            report(tracks[*first].name, 0.0, false);
         }
 
-        // Beam search is meaningfully more accurate on hard audio than taking the greedy
-        // token at every step. The batch pass runs offline at roughly 40x real time and
-        // has always been able to afford it; the live pass turns out to be able to afford
-        // it too, finishing a three second window in about thirty milliseconds on a GPU.
-        // Greedy is kept for the machines where that is not true.
-        let cheap = low_latency && self.options.live_quality == LiveQuality::Fast;
-        let strategy = if cheap {
-            SamplingStrategy::Greedy { best_of: 1 }
-        } else {
-            SamplingStrategy::BeamSearch {
-                beam_size: 5,
-                patience: -1.0,
+        // Tracks are claimed from a shared counter rather than dealt out up front, so a
+        // long track and a short one do not leave a worker idle.
+        let next = AtomicUsize::new(0);
+        let results: Vec<Mutex<Option<Result<TrackTranscript>>>> =
+            tracks.iter().map(|_| Mutex::new(None)).collect();
+
+        let (context, options) = (&self.context, &self.options);
+        // Every track decodes on a state created for it and dropped after it. A reused
+        // state is not a clean one: with the carried prompt cleared and the thread count
+        // held equal, the second track through a state still came out a hundred-odd
+        // words different, over a twenty minute track, from the same track decoded
+        // first — whichever track that was. A fresh state per track gave the same words
+        // in every order and at every worker count. It costs a GPU allocation per
+        // track, well under a second against a pass that takes a minute.
+        let work = || {
+            loop {
+                let Some(&index) = to_do.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    return;
+                };
+                let track = tracks[index];
+                let result = context
+                    .create_state()
+                    .map_err(|e| Error::Transcribe(format!("failed to create a decode state: {e}")))
+                    .and_then(|mut state| {
+                        transcribe_regions(
+                            &mut state,
+                            options,
+                            threads,
+                            track,
+                            &regions[index],
+                            &|secs| report(track.name, secs, false),
+                        )
+                    });
+                report(track.name, 0.0, true);
+                *results[index]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(result);
             }
         };
-        let mut params = FullParams::new(strategy);
-        if let Some(language) = self.options.language.as_deref() {
-            params.set_language(Some(language));
-        }
-        params.set_n_threads(self.options.threads.unwrap_or_else(default_threads));
-        params.set_translate(false);
-        params.set_print_special(false);
-        params.set_print_progress(false);
-        params.set_print_realtime(false);
-        params.set_print_timestamps(false);
 
-        if low_latency {
-            params.set_single_segment(true);
-            // Each window is decoded on its own, without the previous window's tokens as a
-            // prompt. Carrying them sounds like it should help continuity, and it is what
-            // makes the batch pass good, but across short windows it makes the model
-            // repeat the prompt back: "consecutive windows consecutive windows". Losing a
-            // little continuity is the better trade for a preview.
-            params.set_no_context(true);
-
-            if cheap {
-                // Whisper pads every request to a 30 second window internally, so scaling
-                // the context down to the audio that actually exists is most of where the
-                // speed comes from. It is also the single largest quality loss on this
-                // path, which is why it is no longer the default.
-                params.set_audio_ctx(audio_ctx_for(samples.len()));
-                params.set_temperature_inc(0.0);
-            } else {
-                // Full encoder context, and a temperature fallback so a window the model
-                // decodes badly is retried rather than emitted as whatever came out.
-                params.set_temperature_inc(0.2);
-                // Blank and non-speech tokens are where the hallucinated "(upbeat music)"
-                // and subtitle-credit artefacts come from, and short windows over a track
-                // that is mostly quiet invite exactly that.
-                params.set_suppress_blank(true);
-                params.set_suppress_nst(true);
-            }
-        }
-
-        self.state
-            .full(params, samples)
-            .map_err(|e| Error::Transcribe(format!("transcription failed: {e}")))?;
-
-        let count = self.state.full_n_segments();
-        let mut segments = Vec::with_capacity(count.max(0) as usize);
-
-        for index in 0..count {
-            let Some(segment) = self.state.get_segment(index) else {
-                continue;
-            };
-            let text = segment
-                .to_str_lossy()
-                .map_err(|e| Error::Transcribe(format!("bad segment text: {e}")))?
-                .trim()
-                .to_string();
-            if !is_real_speech(&text) {
-                continue;
-            }
-            segments.push(Segment {
-                start_secs: segment.start_timestamp() as f64 / CENTISECONDS + offset_secs,
-                end_secs: segment.end_timestamp() as f64 / CENTISECONDS + offset_secs,
-                text,
+        if workers == 1 {
+            work();
+        } else {
+            let work = &work;
+            std::thread::scope(|scope| {
+                for worker in 1..workers {
+                    std::thread::Builder::new()
+                        .name(format!("batch-transcribe-{worker}"))
+                        .spawn_scoped(scope, move || work())
+                        .expect("spawning a batch worker thread");
+                }
+                work();
             });
         }
 
-        Ok(segments)
-    }
-
-    /// Transcribe a whole track in one pass. This is the authoritative result.
-    pub fn transcribe_track(&mut self, speaker: &str, samples: &[f32]) -> Result<TrackTranscript> {
-        let started = std::time::Instant::now();
-
-        // A track with no speech on it still makes Whisper produce something, so it is
-        // not offered one at all. This is common in practice: an endpoint that stays
-        // silent, or a loopback endpoint no audio was routed through.
-        let regions = crate::live::speech_regions(samples, crate::TARGET_SAMPLE_RATE);
-        if regions.is_empty() {
-            tracing::info!(speaker, "track is silent, skipping transcription");
-            return Ok(TrackTranscript {
-                speaker: speaker.to_string(),
-                segments: Vec::new(),
+        let mut transcripts = Vec::with_capacity(tracks.len());
+        for (index, track) in tracks.iter().enumerate() {
+            let result = results[index]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            transcripts.push(match result {
+                Some(result) => result?,
+                None => TrackTranscript {
+                    speaker: track.name.to_string(),
+                    segments: Vec::new(),
+                },
             });
         }
 
-        // Each region is transcribed with its own position handed in, because Whisper's
-        // timestamps do not locate speech reliably within a track: a file that is quiet
-        // for two seconds and then spoken comes back claiming the speech began at zero.
-        // The merged transcript is ordered by these timestamps, so an unanchored one
-        // puts the wrong track first.
-        let mut segments = Vec::new();
-        for (start, end) in &regions {
-            let offset_secs = *start as f64 / crate::TARGET_SAMPLE_RATE as f64;
-            segments.extend(self.transcribe(&samples[*start..*end], offset_secs)?);
-        }
-
-        let spoken: usize = regions.iter().map(|(start, end)| end - start).sum();
         tracing::info!(
-            speaker,
-            segments = segments.len(),
-            regions = regions.len(),
-            audio_secs = samples.len() as f64 / crate::TARGET_SAMPLE_RATE as f64,
-            spoken_secs = spoken as f64 / crate::TARGET_SAMPLE_RATE as f64,
+            tracks = tracks.len(),
+            workers,
+            spoken_secs = total_secs,
             elapsed_secs = started.elapsed().as_secs_f64(),
-            "track transcribed"
+            "batch pass complete"
         );
 
-        Ok(TrackTranscript {
-            speaker: speaker.to_string(),
-            segments,
-        })
+        Ok(transcripts)
     }
+}
+
+/// Running totals behind [`BatchProgress`], shared by every worker.
+#[derive(Debug, Default)]
+struct Tally {
+    done_secs: f64,
+    tracks_done: usize,
+}
+
+/// Transcribe the speech regions of one track, one `whisper_full` call per region.
+///
+/// Each region is transcribed with its own position handed in, because Whisper's
+/// timestamps do not locate speech reliably within a track: a file that is quiet for two
+/// seconds and then spoken comes back claiming the speech began at zero. The merged
+/// transcript is ordered by these timestamps, so an unanchored one puts the wrong track
+/// first. Context still carries from one region to the next: the decode state keeps the
+/// previous call's tokens as the prompt for the next unless told not to.
+///
+/// `on_region` is told how many seconds of speech each finished region held.
+fn transcribe_regions(
+    state: &mut WhisperState,
+    options: &TranscribeOptions,
+    threads: i32,
+    track: TrackAudio<'_>,
+    regions: &[(usize, usize)],
+    on_region: &dyn Fn(f64),
+) -> Result<TrackTranscript> {
+    let started = Instant::now();
+    let rate = crate::TARGET_SAMPLE_RATE as f64;
+    let speaker = track.name;
+
+    let mut segments = Vec::new();
+    for (start, end) in regions {
+        let offset_secs = *start as f64 / rate;
+        segments.extend(decode(
+            state,
+            options,
+            threads,
+            &track.samples[*start..*end],
+            offset_secs,
+            false,
+        )?);
+        on_region((end - start) as f64 / rate);
+    }
+
+    let spoken: usize = regions.iter().map(|(start, end)| end - start).sum();
+    tracing::info!(
+        speaker,
+        segments = segments.len(),
+        regions = regions.len(),
+        audio_secs = track.samples.len() as f64 / rate,
+        spoken_secs = spoken as f64 / rate,
+        elapsed_secs = started.elapsed().as_secs_f64(),
+        "track transcribed"
+    );
+
+    Ok(TrackTranscript {
+        speaker: speaker.to_string(),
+        segments,
+    })
 }
 
 /// A running live transcription worker.

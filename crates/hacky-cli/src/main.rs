@@ -81,6 +81,11 @@ struct TranscribeArgs {
     #[arg(long, default_value = "en")]
     language: String,
 
+    /// Tracks to decode at once. Each needs its own decode state on the GPU. Defaults
+    /// to two, which is where the gain is on a GPU; one is the same as the old sequential pass.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
+    parallel: Option<u8>,
+
     #[arg(
         long,
         value_delimiter = ',',
@@ -163,6 +168,10 @@ struct RecordArgs {
     #[arg(long, default_value = "en")]
     language: String,
 
+    /// Tracks the batch pass decodes at once. See `transcribe --help`.
+    #[arg(long, value_parser = clap::value_parser!(u8).range(1..))]
+    parallel: Option<u8>,
+
     /// Transcript formats to write: markdown, srt, json.
     ///
     /// Checked by clap rather than by the writer loop, which only reached an unknown name
@@ -218,6 +227,7 @@ fn transcribe(args: TranscribeArgs) -> Result<()> {
     let models = Models {
         batch: args.model,
         language: (args.language != "auto").then_some(args.language),
+        parallel_tracks: args.parallel.map(usize::from),
         ..Models::default()
     };
 
@@ -300,6 +310,7 @@ fn record(args: RecordArgs) -> Result<()> {
         live: args.live_model,
         batch: args.model,
         language: (args.language != "auto").then_some(args.language),
+        parallel_tracks: args.parallel.map(usize::from),
     };
 
     // Started before the wait so the preview is running for the whole recording. A

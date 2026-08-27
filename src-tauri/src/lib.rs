@@ -11,6 +11,7 @@ use std::sync::mpsc::Receiver;
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use tauri::ipc::Channel;
 
 use hacky_core::devices::{self, Endpoint};
 use hacky_core::live::LiveSegment;
@@ -80,6 +81,21 @@ pub struct FinishedSummary {
     pub overlap_trimmed_frames: u64,
 }
 
+/// Where a batch pass has got to, streamed to the window over a channel while
+/// [`transcribe_last`] runs.
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchProgressEvent {
+    /// `loading` while the model is being brought onto the GPU, `transcribing` while
+    /// audio is being decoded, `writing` while the transcript files are produced.
+    pub stage: &'static str,
+    /// The track the report is about, if any.
+    pub track: String,
+    /// Fraction of the transcription work done, from 0 to 1.
+    pub fraction: f64,
+    pub tracks_done: usize,
+    pub track_count: usize,
+}
+
 /// Everything the window needs to remember between commands.
 #[derive(Default)]
 pub struct AppState {
@@ -87,6 +103,26 @@ pub struct AppState {
     live: Mutex<Option<Receiver<LiveSegment>>>,
     live_pass: Mutex<Option<LivePassHandle>>,
     last_summary: Mutex<Option<SessionSummary>>,
+    #[cfg_attr(not(feature = "transcribe"), allow(dead_code))]
+    batch: Mutex<BatchModel>,
+}
+
+/// The batch model, held between passes.
+///
+/// Bringing large-v3 onto the GPU is a fixed cost paid before any audio is touched: a
+/// few seconds when the three gigabyte file is still in the OS cache, considerably
+/// longer from a cold disk. So it is loaded in the background the moment a recording
+/// stops, while the preview is still being read, and kept afterwards so a second
+/// Re-transcribe starts at once. It is let go when the next recording starts: the live
+/// model needs the GPU then, and a machine with less memory than a workstation should
+/// not have to hold both.
+///
+/// The lock is held for the whole of a load and the whole of a pass. A Re-transcribe
+/// click that lands mid-load waits for the model rather than loading a second copy.
+#[derive(Default)]
+struct BatchModel {
+    #[cfg(feature = "transcribe")]
+    loaded: Option<hacky_core::transcribe::Transcriber>,
 }
 
 /// Holds the live worker so it stops when the session does.
@@ -134,6 +170,8 @@ fn start_session(
     if slot.is_some() {
         return Err("a recording is already running".into());
     }
+
+    release_batch_model(&state);
 
     let configs = tracks
         .into_iter()
@@ -311,7 +349,12 @@ fn poll(state: State<'_, AppState>) -> Result<Poll, String> {
 /// Windows paints "Not Responding" over it. Nothing here holds a lock across an await —
 /// there are no awaits — so the plain `Mutex` state is still correct on a worker thread.
 #[tauri::command(async)]
-fn stop_session(state: State<'_, AppState>, keep_raw: bool) -> Result<StopResult, String> {
+fn stop_session(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    keep_raw: bool,
+    batch_model: String,
+) -> Result<StopResult, String> {
     let session = state
         .session
         .lock()
@@ -369,32 +412,109 @@ fn stop_session(state: State<'_, AppState>, keep_raw: bool) -> Result<StopResult
     // Kept so the batch pass can transcribe without re-reading the files from disk.
     *state.last_summary.lock().map_err(|_| "state is poisoned")? = Some(summary);
 
+    // Started after everything above has been written, not before: the load reads
+    // gigabytes from disk, and the WAV conversion had the disk first.
+    warm_batch_model(app, batch_model);
+
     Ok(result)
+}
+
+/// Let go of the batch model before the live one loads, so a GPU with less memory than a
+/// workstation does not have to hold both. The lock is only tried: a pass or a warm-up
+/// that is using the model right now is not worth blocking a Record click on, and the
+/// model is simply kept in that case.
+fn release_batch_model(state: &AppState) {
+    #[cfg(feature = "transcribe")]
+    if let Ok(mut batch) = state.batch.try_lock()
+        && batch.loaded.take().is_some()
+    {
+        tracing::info!("batch model released for the recording");
+    }
+    #[cfg(not(feature = "transcribe"))]
+    let _ = state;
+}
+
+/// Load the batch model in the background, so it is on the GPU by the time Re-transcribe
+/// is clicked. A model already loaded from the same file is kept as it is.
+#[cfg(feature = "transcribe")]
+fn warm_batch_model(app: tauri::AppHandle, model: String) {
+    use tauri::Manager;
+
+    let spawned = std::thread::Builder::new()
+        .name("batch-warm".into())
+        .spawn(move || {
+            let state = app.state::<AppState>();
+            let mut batch = state
+                .batch
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if batch
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.model_path() == std::path::Path::new(&model))
+            {
+                return;
+            }
+            // Dropped before the load rather than after, so two models are never on
+            // the GPU at once.
+            batch.loaded = None;
+            tracing::info!(model, "warming the batch model");
+            match load_batch_model(&model) {
+                Ok(loaded) => batch.loaded = Some(loaded),
+                // Not an error yet: if the file is missing, Re-transcribe will say so
+                // when it is clicked, which is when the message can be acted on.
+                Err(error) => tracing::warn!(%error, "could not warm the batch model"),
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "could not start warming the batch model");
+    }
+}
+
+#[cfg(not(feature = "transcribe"))]
+fn warm_batch_model(_app: tauri::AppHandle, _model: String) {}
+
+#[cfg(feature = "transcribe")]
+fn load_batch_model(model: &str) -> Result<hacky_core::transcribe::Transcriber, String> {
+    use hacky_core::transcribe::{TranscribeOptions, Transcriber};
+
+    let options = TranscribeOptions {
+        model_path: PathBuf::from(model),
+        language: Some("en".to_string()),
+        ..TranscribeOptions::default()
+    };
+    Transcriber::load(options).map_err(|e| e.to_string())
 }
 
 /// Re-transcribe the last recording in full. This result replaces the live text.
 ///
 /// `async` for the same reason as [`stop_session`], and more urgently: this loads a model
 /// and runs it over every track, which is minutes of work, not seconds.
+///
+/// Progress goes back over `on_progress` as it happens, since the call itself only
+/// returns at the end.
 #[tauri::command(async)]
 fn transcribe_last(
     state: State<'_, AppState>,
     model: String,
     formats: Vec<String>,
+    on_progress: Channel<BatchProgressEvent>,
 ) -> Result<Vec<TranscriptLine>, String> {
     let summary = state.last_summary.lock().map_err(|_| "state is poisoned")?;
     let summary = summary.as_ref().ok_or("nothing has been recorded yet")?;
-    run_batch_pass(summary, &model, &formats)
+    run_batch_pass(&state, summary, &model, &formats, &on_progress)
 }
 
 #[cfg(feature = "transcribe")]
 fn run_batch_pass(
+    state: &AppState,
     summary: &SessionSummary,
     model: &str,
     formats: &[String],
+    on_progress: &Channel<BatchProgressEvent>,
 ) -> Result<Vec<TranscriptLine>, String> {
     use hacky_core::merge;
-    use hacky_core::transcribe::{TranscribeOptions, Transcriber};
+    use hacky_core::transcribe::{BatchProgress, TrackAudio};
 
     // Check the format names before loading a model and spending minutes on inference.
     // Rejecting one from inside the write loop below threw away all of that work and left
@@ -405,21 +525,55 @@ fn run_batch_pass(
         }
     }
 
-    let options = TranscribeOptions {
-        model_path: PathBuf::from(model),
-        language: Some("en".to_string()),
-        ..TranscribeOptions::default()
+    let track_count = summary.tracks.len();
+    let report = |stage: &'static str, track: &str, tracks_done: usize, fraction: f64| {
+        // A window that has gone away has nothing to be told; the pass still finishes
+        // and writes its files.
+        let _ = on_progress.send(BatchProgressEvent {
+            stage,
+            track: track.to_string(),
+            fraction,
+            tracks_done,
+            track_count,
+        });
     };
-    let mut transcriber = Transcriber::load(options).map_err(|e| e.to_string())?;
 
-    let mut transcripts = Vec::with_capacity(summary.tracks.len());
-    for track in &summary.tracks {
-        transcripts.push(
-            transcriber
-                .transcribe_track(&track.name, &track.samples)
-                .map_err(|e| e.to_string())?,
-        );
+    // Reported before taking the lock, because the lock is what a warm-up in progress
+    // is holding, and waiting on it is the load as far as the window is concerned.
+    report("loading", "", 0, 0.0);
+    let mut batch = state.batch.lock().map_err(|_| "state is poisoned")?;
+    if batch
+        .loaded
+        .as_ref()
+        .is_none_or(|loaded| loaded.model_path() != std::path::Path::new(model))
+    {
+        batch.loaded = None;
+        batch.loaded = Some(load_batch_model(model)?);
     }
+    let Some(transcriber) = batch.loaded.as_mut() else {
+        return Err("the batch model is not loaded".into());
+    };
+
+    let audio: Vec<TrackAudio<'_>> = summary
+        .tracks
+        .iter()
+        .map(|track| TrackAudio {
+            name: &track.name,
+            samples: &track.samples,
+        })
+        .collect();
+    let sink = |progress: BatchProgress| {
+        report(
+            "transcribing",
+            &progress.track,
+            progress.tracks_done,
+            progress.fraction(),
+        );
+    };
+    let transcripts = transcriber
+        .transcribe_tracks(&audio, &sink)
+        .map_err(|e| e.to_string())?;
+    report("writing", "", track_count, 1.0);
 
     let merged = merge::merge(&transcripts);
     let joined = merge::coalesce(&merged, merge::pause_break_gap());
@@ -456,9 +610,11 @@ fn run_batch_pass(
 
 #[cfg(not(feature = "transcribe"))]
 fn run_batch_pass(
+    _state: &AppState,
     _summary: &SessionSummary,
     _model: &str,
     _formats: &[String],
+    _on_progress: &Channel<BatchProgressEvent>,
 ) -> Result<Vec<TranscriptLine>, String> {
     Err("this build has no transcription support; rebuild with scripts/build-transcribe.ps1".into())
 }

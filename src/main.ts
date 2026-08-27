@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 /** How often to ask the backend for new waveform and transcript data. */
 const POLL_INTERVAL_MS = 100;
@@ -15,6 +15,14 @@ const WAVEFORM_HISTORY = 3000;
  * different paragraphs the moment the batch result replaces the preview.
  */
 const PAUSE_BREAK_GAP_SECS = 5.0 - 2 * 0.2;
+/**
+ * The model the batch pass runs. Told to the backend both when a recording stops, so it
+ * can start loading while the preview is still being read, and when Re-transcribe is
+ * clicked, so the two agree on which model is meant.
+ */
+const BATCH_MODEL = "models/ggml-large-v3.bin";
+/** How long the Copy button says "Copied" before going back to "Copy". */
+const COPIED_FEEDBACK_MS = 1500;
 
 type Endpoint = "input" | "output";
 
@@ -65,6 +73,15 @@ interface StopResult {
   lines: TranscriptLine[];
 }
 
+/** One report from the batch pass, streamed while `transcribe_last` runs. */
+interface BatchProgress {
+  stage: "loading" | "transcribing" | "writing";
+  track: string;
+  fraction: number;
+  tracks_done: number;
+  track_count: number;
+}
+
 /** A row in the left pane, plus the waveform history the canvas draws from. */
 interface Track {
   id: number;
@@ -93,6 +110,10 @@ const els = {
   transcript: document.getElementById("transcript") as HTMLElement,
   retranscribe: document.getElementById("retranscribe") as HTMLButtonElement,
   reset: document.getElementById("reset") as HTMLButtonElement,
+  copy: document.getElementById("copy") as HTMLButtonElement,
+  progress: document.getElementById("progress") as HTMLElement,
+  progressBar: document.getElementById("progress-bar") as HTMLElement,
+  progressLabel: document.getElementById("progress-label") as HTMLElement,
   template: document.getElementById("track-template") as HTMLTemplateElement,
 };
 
@@ -225,34 +246,32 @@ function drawWaveform(track: Track): void {
   ctx.stroke();
 }
 
-/** Reset only means something when there is a transcript and nothing is recording. */
-function updateResetAvailability(): void {
+/**
+ * Reset only means something when there is a transcript and nothing is recording. Copy
+ * needs only the transcript: the preview is worth copying mid-recording too.
+ */
+function updateActionAvailability(): void {
   els.reset.disabled = recording || transcriptLines.length === 0;
+  els.copy.disabled = transcriptLines.length === 0;
 }
 
-function renderTranscript(): void {
-  updateResetAvailability();
-
-  if (transcriptLines.length === 0) {
-    els.transcript.innerHTML = '<p class="empty">Nothing yet.</p>';
-    return;
-  }
-
-  const atBottom =
-    els.transcript.scrollHeight - els.transcript.scrollTop - els.transcript.clientHeight < 40;
-
-  // A live window boundary rarely lands on a sentence boundary, so consecutive windows
-  // from the same track are joined into one paragraph. Otherwise a single continuous
-  // run of speech renders as a column of fragments.
-  //
-  // Up to a point: a pause of PAUSE_BREAK_GAP_SECS or more starts a new block even on the
-  // same track, because that is a new region rather than a continuing one, and it
-  // gets its own timestamp so the transcript can be scanned by time. Measured from the
-  // previous segment's end to this one's start, so the gap reflects how long the silence
-  // was rather than how much was said before it. Matches merge::pause_break_gap() on the
-  // Rust side, so the preview and the batch transcript break in the same places.
+/**
+ * Group the transcript into the blocks it is shown and copied as.
+ *
+ * A live window boundary rarely lands on a sentence boundary, so consecutive windows
+ * from the same track are joined into one paragraph. Otherwise a single continuous
+ * run of speech renders as a column of fragments.
+ *
+ * Up to a point: a pause of PAUSE_BREAK_GAP_SECS or more starts a new block even on the
+ * same track, because that is a new region rather than a continuing one, and it
+ * gets its own timestamp so the transcript can be scanned by time. Measured from the
+ * previous segment's end to this one's start, so the gap reflects how long the silence
+ * was rather than how much was said before it. Matches merge::pause_break_gap() on the
+ * Rust side, so the preview and the batch transcript break in the same places.
+ */
+function groupBlocks(lines: TranscriptLine[]): TranscriptLine[] {
   const blocks: TranscriptLine[] = [];
-  for (const line of transcriptLines) {
+  for (const line of lines) {
     const previous = blocks[blocks.length - 1];
     const continues =
       previous !== undefined &&
@@ -266,6 +285,86 @@ function renderTranscript(): void {
       blocks.push({ ...line });
     }
   }
+  return blocks;
+}
+
+/**
+ * The transcript as plain text, one block per paragraph, laid out the way it is on
+ * screen. Plain rather than Markdown because the clipboard is most often headed for a
+ * chat box or a document, where the emphasis markers would just be noise.
+ */
+function transcriptText(): string {
+  return groupBlocks(transcriptLines)
+    .map((block) => `${block.track} [${formatTime(block.start_secs)}]\n${block.text}`)
+    .join("\n\n");
+}
+
+/**
+ * Put text on the clipboard.
+ *
+ * The clipboard API is only offered on a secure origin and can still refuse, so the
+ * old command is kept as the fallback: it is deprecated, but it is what every webview
+ * still answers to.
+ */
+async function writeClipboard(text: string): Promise<void> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall through to the command below.
+    }
+  }
+
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  const copied = document.execCommand("copy");
+  area.remove();
+  if (!copied) {
+    throw new Error("the clipboard is not available");
+  }
+}
+
+let copiedTimer: number | undefined;
+
+async function copyTranscript(): Promise<void> {
+  if (transcriptLines.length === 0) return;
+
+  try {
+    await writeClipboard(transcriptText());
+  } catch (error) {
+    setStatus(`could not copy: ${error}`, true);
+    return;
+  }
+
+  // Say so on the button itself, which is where the eye is, and only briefly.
+  els.copy.textContent = "Copied";
+  if (copiedTimer !== undefined) {
+    window.clearTimeout(copiedTimer);
+  }
+  copiedTimer = window.setTimeout(() => {
+    els.copy.textContent = "Copy";
+    copiedTimer = undefined;
+  }, COPIED_FEEDBACK_MS);
+}
+
+function renderTranscript(): void {
+  updateActionAvailability();
+
+  if (transcriptLines.length === 0) {
+    els.transcript.innerHTML = '<p class="empty">Nothing yet.</p>';
+    return;
+  }
+
+  const atBottom =
+    els.transcript.scrollHeight - els.transcript.scrollTop - els.transcript.clientHeight < 40;
+
+  const blocks = groupBlocks(transcriptLines);
 
   els.transcript.innerHTML = "";
   for (const line of blocks) {
@@ -384,7 +483,12 @@ async function stopRecording(): Promise<void> {
   }
 
   try {
-    const result = await invoke<StopResult>("stop_session", { keepRaw: false });
+    const result = await invoke<StopResult>("stop_session", {
+      keepRaw: false,
+      // Starts loading the batch model in the background, so Re-transcribe does not pay
+      // the load when it is clicked.
+      batchModel: BATCH_MODEL,
+    });
     // The poll timer is already stopped, so the preview lines produced during shutdown
     // arrive with the stop result instead.
     if (result.lines.length > 0) {
@@ -406,7 +510,7 @@ async function stopRecording(): Promise<void> {
   els.record.textContent = "Record";
   els.record.classList.remove("recording");
   els.addTrack.disabled = false;
-  updateResetAvailability();
+  updateActionAvailability();
   // Not unconditionally: a build without transcription support disables this at startup,
   // and re-enabling it here let the user tick a box that makes the next Record fail after
   // the session had already started.
@@ -437,14 +541,55 @@ async function resetTranscript(): Promise<void> {
   setStatus("transcript cleared; the recordings are still on disk");
 }
 
+/** Draw one batch-pass report on the bar under the transcript header. */
+function showProgress(progress: BatchProgress): void {
+  els.progress.hidden = false;
+  const percent = Math.round(progress.fraction * 100);
+
+  switch (progress.stage) {
+    case "loading":
+      // Nothing to count while the model loads, so the bar sweeps instead.
+      els.progress.classList.add("indeterminate");
+      els.progressLabel.textContent = "Loading model…";
+      break;
+    case "transcribing":
+      els.progress.classList.remove("indeterminate");
+      els.progressBar.style.width = `${percent}%`;
+      els.progressLabel.textContent =
+        `Transcribing · ${percent}% · ${progress.tracks_done} of ${progress.track_count} track` +
+        `${progress.track_count === 1 ? "" : "s"} done`;
+      break;
+    case "writing":
+      els.progress.classList.remove("indeterminate");
+      els.progressBar.style.width = "100%";
+      els.progressLabel.textContent = "Writing transcript…";
+      break;
+  }
+}
+
+function hideProgress(): void {
+  els.progress.hidden = true;
+  els.progress.classList.remove("indeterminate");
+  els.progressBar.style.width = "0";
+  els.progressLabel.textContent = "";
+}
+
 async function retranscribe(): Promise<void> {
   els.retranscribe.disabled = true;
-  setStatus("transcribing every track in full, this takes a moment");
+  els.reset.disabled = true;
+  setStatus("transcribing every track in full");
+
+  // Progress arrives over a channel while the command runs, since the command itself
+  // only returns at the end.
+  const onProgress = new Channel<BatchProgress>();
+  onProgress.onmessage = showProgress;
+  showProgress({ stage: "loading", track: "", fraction: 0, tracks_done: 0, track_count: 0 });
 
   try {
     const lines = await invoke<TranscriptLine[]>("transcribe_last", {
-      model: "models/ggml-large-v3.bin",
+      model: BATCH_MODEL,
       formats: ["markdown"],
+      onProgress,
     });
     // The batch pass replaces the live text rather than appending to it: it saw each
     // track whole, so it is strictly better informed than the windowed preview.
@@ -454,7 +599,9 @@ async function retranscribe(): Promise<void> {
   } catch (error) {
     setStatus(String(error), true);
   } finally {
+    hideProgress();
     els.retranscribe.disabled = false;
+    updateActionAvailability();
   }
 }
 
@@ -486,6 +633,7 @@ async function main(): Promise<void> {
   els.record.addEventListener("click", () => (recording ? stopRecording() : startRecording()));
   els.retranscribe.addEventListener("click", retranscribe);
   els.reset.addEventListener("click", resetTranscript);
+  els.copy.addEventListener("click", copyTranscript);
   window.addEventListener("resize", () => tracks.forEach(drawWaveform));
 
   tracks.forEach(drawWaveform);

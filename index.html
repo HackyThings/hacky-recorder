@@ -42,9 +42,14 @@
         <div class="pane-head">
           <h2>Transcript</h2>
           <div class="pane-actions">
+            <button id="copy" disabled title="Copy the transcript to the clipboard">Copy</button>
             <button id="reset" disabled>Reset</button>
             <button id="retranscribe" disabled>Re-transcribe in full</button>
           </div>
+        </div>
+        <div id="progress" class="progress" hidden>
+          <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+          <span id="progress-label" class="progress-label"></span>
         </div>
         <div id="transcript" class="transcript">
           <p class="empty">Nothing yet.</p>

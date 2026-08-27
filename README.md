@@ -84,7 +84,11 @@ To build the app yourself instead:
 ```
 
 Track rows on the left, transcript on the right. Add as many tracks as you like, name
-them, and point each at any input or output endpoint.
+them, and point each at any input or output endpoint. **Copy** puts the transcript on the
+clipboard as plain text, live preview included. **Re-transcribe in full** runs the batch
+pass over every track and shows its progress as it goes; the batch model starts loading
+in the background the moment a recording stops, so by the time it is clicked the wait is
+mostly the transcription itself.
 
 Or the command line:
 
@@ -169,6 +173,13 @@ interrupted run still leaves a transcript.
 result is the transcript worth keeping. Whisper conditions on the text it has already
 produced, so a whole track in one pass beats the same audio in windows. Pass
 `--formats markdown,srt,json` to write more than one.
+
+The batch pass decodes two tracks at once by default, each on a decode state of its own
+sharing one copy of the model. On a GPU the decoder is what takes the time, and it leaves
+the device mostly idle between tokens, so a second track fills the gaps rather than
+competing: on a twenty minute two track session that took the pass from 94 s to 68 s.
+`--parallel 1` restores the sequential pass. Each track is decoded whole on a fresh state
+either way, so the words are the same whichever way it runs.
 
 Windows are cut at quiet points rather than on a fixed timer, and windows below a noise
 gate are never sent to the model, because Whisper reliably invents speech when handed

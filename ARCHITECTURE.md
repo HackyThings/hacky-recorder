@@ -91,6 +91,24 @@ during recording and is labelled as provisional. The **batch pass** runs over ea
 track once recording stops and replaces it. The live pass exists for feedback; the batch
 pass is the transcript.
 
+The batch pass reports progress in seconds of speech decoded, which is what its time is
+proportional to, and decodes tracks two at a time. Every track gets a decode state of its
+own, created from the one loaded model and dropped afterwards. That is the one form of
+parallelism that costs nothing: whisper.cpp's own `whisper_full_parallel` splits a single
+track into chunks and is documented to lose accuracy at the seams, whereas a whole track
+per state keeps every track's context intact. The gain comes from the decoder being
+latency-bound on a GPU — one token at a time through a small graph — so a second track's
+tokens fill the gaps the first leaves. whisper.cpp does offer a progress callback, but it
+only fires once per thirty second chunk inside a single call; counting our own regions
+is finer.
+
+A state per track rather than per worker is deliberate. Reusing one state for the next
+track changed that track's words — by a hundred-odd over twenty minutes, in whichever
+order the tracks were given — even with the carried prompt cleared and the thread count
+held equal. A fresh state gave the same words in every order and at every worker count.
+So the sequential pass had an order dependence all along, and the parallel one removed
+it rather than adding one.
+
 ## Two more things the live pass has to get right
 
 **Windows are cut at quiet points, not on a timer.** Slicing every N seconds regardless of

@@ -20,6 +20,8 @@ pub struct Models {
     /// Large and accurate. Runs once per track after recording stops.
     pub batch: PathBuf,
     pub language: Option<String>,
+    /// Tracks the batch pass decodes at once. `None` takes the core's default.
+    pub parallel_tracks: Option<usize>,
 }
 
 impl Default for Models {
@@ -28,6 +30,7 @@ impl Default for Models {
             live: PathBuf::from("models/ggml-base.en.bin"),
             batch: PathBuf::from("models/ggml-large-v3.bin"),
             language: Some("en".to_string()),
+            parallel_tracks: None,
         }
     }
 }
@@ -36,6 +39,7 @@ impl Default for Models {
 mod enabled {
     use super::*;
 
+    use std::io::Write;
     use std::sync::mpsc;
     use std::thread::JoinHandle;
 
@@ -43,7 +47,20 @@ mod enabled {
     use hacky_core::live::{LiveSegment, LiveSource};
     use hacky_core::merge::{self, TranscriptLog};
     use hacky_core::session::SessionSummary;
-    use hacky_core::transcribe::{LiveTranscriber, TranscribeOptions, Transcriber};
+    use hacky_core::transcribe::{
+        BatchProgress, LiveTranscriber, TrackAudio, TranscribeOptions, Transcriber,
+    };
+
+    /// Redraw the batch pass's progress in place on one console line.
+    fn print_progress(progress: BatchProgress) {
+        print!(
+            "\r  {:>3.0}%  {} of {} track(s) done   ",
+            progress.fraction() * 100.0,
+            progress.tracks_done,
+            progress.track_count
+        );
+        let _ = std::io::stdout().flush();
+    }
 
     /// A live pass running alongside a recording.
     pub struct LivePass {
@@ -120,10 +137,12 @@ mod enabled {
         models: &Models,
         formats: &[String],
     ) -> Result<Vec<PathBuf>> {
+        let defaults = TranscribeOptions::default();
         let options = TranscribeOptions {
             model_path: models.batch.clone(),
             language: models.language.clone(),
-            ..TranscribeOptions::default()
+            parallel_tracks: models.parallel_tracks.unwrap_or(defaults.parallel_tracks),
+            ..defaults
         };
 
         println!(
@@ -134,15 +153,18 @@ mod enabled {
         let mut transcriber =
             Transcriber::load(options).context("failed to load the batch model")?;
 
-        let mut transcripts = Vec::with_capacity(summary.tracks.len());
-        for track in &summary.tracks {
-            println!("  {}...", track.name);
-            transcripts.push(
-                transcriber
-                    .transcribe_track(&track.name, &track.samples)
-                    .with_context(|| format!("failed to transcribe {}", track.name))?,
-            );
-        }
+        let audio: Vec<TrackAudio<'_>> = summary
+            .tracks
+            .iter()
+            .map(|track| TrackAudio {
+                name: &track.name,
+                samples: &track.samples,
+            })
+            .collect();
+        let transcripts = transcriber
+            .transcribe_tracks(&audio, &print_progress)
+            .context("failed to transcribe")?;
+        println!();
 
         let merged = merge::merge(&transcripts);
         let joined = merge::coalesce(&merged, merge::pause_break_gap());
@@ -187,23 +209,27 @@ mod enabled {
         output_stem: &Path,
         formats: &[String],
     ) -> Result<Vec<PathBuf>> {
+        let defaults = TranscribeOptions::default();
         let options = TranscribeOptions {
             model_path: models.batch.clone(),
             language: models.language.clone(),
-            ..TranscribeOptions::default()
+            parallel_tracks: models.parallel_tracks.unwrap_or(defaults.parallel_tracks),
+            ..defaults
         };
         let mut transcriber =
             Transcriber::load(options).context("failed to load the transcription model")?;
 
-        let mut transcripts = Vec::with_capacity(tracks.len());
-        for track in &tracks {
-            println!("  {}...", track.name);
-            transcripts.push(
-                transcriber
-                    .transcribe_track(&track.name, &track.samples)
-                    .with_context(|| format!("failed to transcribe {}", track.name))?,
-            );
-        }
+        let audio: Vec<TrackAudio<'_>> = tracks
+            .iter()
+            .map(|track| TrackAudio {
+                name: &track.name,
+                samples: &track.samples,
+            })
+            .collect();
+        let transcripts = transcriber
+            .transcribe_tracks(&audio, &print_progress)
+            .context("failed to transcribe")?;
+        println!();
 
         let merged = merge::merge(&transcripts);
         let joined = merge::coalesce(&merged, merge::pause_break_gap());
