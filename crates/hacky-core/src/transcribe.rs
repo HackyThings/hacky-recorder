@@ -13,6 +13,7 @@
 //! Both passes go through [`Transcriber`]. The difference is the model that gets loaded
 //! and how much audio is handed over at a time.
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -22,12 +23,14 @@ use std::time::{Duration, Instant};
 
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    WhisperTokenId,
 };
 
 use crate::error::{Error, Result};
 use crate::live::{LiveSegment, LiveSource};
 use crate::merge::{
-    Segment, TrackTranscript, collapse_repeated_phrases, is_real_speech, strip_repeated_prefix,
+    PendingToken, Segment, Token, TrackTranscript, collapse_repeated_phrases, confidence_of,
+    is_real_speech, strip_repeated_prefix, words_from_tokens,
 };
 
 /// Whisper works in units of 10 ms.
@@ -171,24 +174,13 @@ impl Transcriber {
         &self.options.model_path
     }
 
-    fn threads(&self) -> i32 {
-        self.options.threads.unwrap_or_else(default_threads)
-    }
-
     /// Transcribe mono audio at [`crate::TARGET_SAMPLE_RATE`] at full quality.
     ///
     /// `offset_secs` is added to every timestamp, so a caller transcribing a window out
     /// of the middle of a track still gets timestamps on the session clock.
     pub fn transcribe(&mut self, samples: &[f32], offset_secs: f64) -> Result<Vec<Segment>> {
-        let threads = self.threads();
-        decode(
-            &mut self.state,
-            &self.options,
-            threads,
-            samples,
-            offset_secs,
-            false,
-        )
+        let setup = decode_setup(&self.options, &self.context, None);
+        decode(&mut self.state, &setup, samples, offset_secs, false)
     }
 
     /// Transcribe a short window for the live preview.
@@ -204,16 +196,50 @@ impl Transcriber {
     /// temperature fallback is off. Under the default [`LiveQuality::Accurate`] neither
     /// shortcut is taken, because on a GPU the speed they buy is not needed.
     pub fn transcribe_window(&mut self, samples: &[f32], offset_secs: f64) -> Result<Vec<Segment>> {
-        let threads = self.threads();
-        decode(
-            &mut self.state,
-            &self.options,
-            threads,
-            samples,
-            offset_secs,
-            true,
-        )
+        let setup = decode_setup(&self.options, &self.context, None);
+        decode(&mut self.state, &setup, samples, offset_secs, true)
     }
+}
+
+/// What one `whisper_full` call needs besides the audio and the state it runs on.
+#[derive(Clone, Copy)]
+struct DecodeSetup<'a> {
+    options: &'a TranscribeOptions,
+    threads: i32,
+    /// The end-of-text token. Every special token — timestamps, language, task — has an
+    /// id at or above it, which is how whisper.cpp itself tells text from markup.
+    eot: WhisperTokenId,
+    /// Set by whoever wants the call to stop. Polled by whisper.cpp after every encoder
+    /// pass and every decoded token.
+    cancel: Option<&'a AtomicBool>,
+}
+
+/// A free function over the fields rather than a method on [`Transcriber`], so a caller
+/// can hold the setup and `&mut self.state` at the same time.
+fn decode_setup<'a>(
+    options: &'a TranscribeOptions,
+    context: &WhisperContext,
+    cancel: Option<&'a AtomicBool>,
+) -> DecodeSetup<'a> {
+    DecodeSetup {
+        options,
+        threads: options.threads.unwrap_or_else(default_threads),
+        eot: context.token_eot(),
+        cancel,
+    }
+}
+
+/// whisper.cpp's abort callback: `user_data` is the [`AtomicBool`] from
+/// [`DecodeSetup::cancel`], and returning true aborts the call.
+///
+/// whisper-rs 0.16 has a "safe" wrapper for this, but it registers a trampoline
+/// monomorphised on the closure type over a pointer to a double-boxed `dyn FnMut`, which
+/// reads the wrong memory the first time it fires. The raw pair with a plain pointer is
+/// the sound path.
+unsafe extern "C" fn abort_when_set(user_data: *mut c_void) -> bool {
+    // SAFETY: `decode` passes a pointer to an `AtomicBool` it borrows for longer than the
+    // `whisper_full` call that invokes this, and nothing frees it meanwhile.
+    unsafe { (*(user_data as *const AtomicBool)).load(Ordering::Relaxed) }
 }
 
 /// One `whisper_full` call over `samples`, on whichever decode state the caller owns.
@@ -222,8 +248,7 @@ impl Transcriber {
 /// once without any of them needing the whole [`Transcriber`].
 fn decode(
     state: &mut WhisperState,
-    options: &TranscribeOptions,
-    threads: i32,
+    setup: &DecodeSetup<'_>,
     samples: &[f32],
     offset_secs: f64,
     low_latency: bool,
@@ -231,6 +256,15 @@ fn decode(
     if samples.is_empty() {
         return Ok(Vec::new());
     }
+    let cancelled = || {
+        setup
+            .cancel
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    };
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let options = setup.options;
 
     // Beam search is meaningfully more accurate on hard audio than taking the greedy
     // token at every step. The batch pass runs offline well faster than real time and
@@ -250,7 +284,7 @@ fn decode(
     if let Some(language) = options.language.as_deref() {
         params.set_language(Some(language));
     }
-    params.set_n_threads(threads);
+    params.set_n_threads(setup.threads);
     params.set_translate(false);
     params.set_print_special(false);
     params.set_print_progress(false);
@@ -285,9 +319,32 @@ fn decode(
         }
     }
 
-    state
-        .full(params, samples)
-        .map_err(|e| Error::Transcribe(format!("transcription failed: {e}")))?;
+    if !low_latency {
+        // Per-token timestamps, so the batch pass can put a time on every word. This is
+        // post-processing over the tokens the decoder already produced, so the words do
+        // not change; `max_len` is left at zero so whisper does not re-split the
+        // segments around them either.
+        params.set_token_timestamps(true);
+    }
+
+    if let Some(flag) = setup.cancel {
+        // SAFETY: `flag` outlives this function, and so the `full` call below, which is
+        // the only thing that invokes the callback.
+        unsafe {
+            params.set_abort_callback(Some(abort_when_set));
+            params.set_abort_callback_user_data(flag as *const AtomicBool as *mut c_void);
+        }
+    }
+
+    if let Err(error) = state.full(params, samples) {
+        // Only the flag says whether this was asked for. whisper reports an abort with
+        // the same negative codes it uses for a genuine encode or decode failure.
+        return if cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Err(Error::Transcribe(format!("transcription failed: {error}")))
+        };
+    }
 
     let count = state.full_n_segments();
     let mut segments = Vec::with_capacity(count.max(0) as usize);
@@ -304,10 +361,61 @@ fn decode(
         if !is_real_speech(&text) {
             continue;
         }
+        let start_secs = segment.start_timestamp() as f64 / CENTISECONDS + offset_secs;
+        let end_secs = segment.end_timestamp() as f64 / CENTISECONDS + offset_secs;
+
+        // Every token the decoder emitted, with the probability it gave it. The
+        // timestamp tokens that open and close a segment are in the list too, at
+        // probabilities near one, and must not count.
+        //
+        // Whisper's vocabulary is byte-level, so one character can be split across
+        // tokens, and a token's bytes on their own are then not a string at all. Bytes
+        // are gathered until they decode, and the pieces that made up a character are
+        // handed on as one token with the lowest of their probabilities.
+        let mut tokens = Vec::with_capacity(segment.n_tokens().max(0) as usize);
+        let mut pending = PendingToken::default();
+        // Token times are on the region's clock like the segment's, and are -1 when
+        // they were not computed. Clamped into the segment: whisper pads its analysis
+        // frame, and a token can land in the padding.
+        let at = |centis: i64| {
+            (centis >= 0)
+                .then(|| (centis as f64 / CENTISECONDS + offset_secs).clamp(start_secs, end_secs))
+        };
+        for token_index in 0..segment.n_tokens() {
+            let Some(token) = segment.get_token(token_index) else {
+                continue;
+            };
+            let data = token.token_data();
+            let bytes = token.to_bytes().unwrap_or_default();
+            if token.token_id() >= setup.eot {
+                // A special token is complete on its own; whatever was pending before
+                // it never finished a character.
+                tokens.extend(pending.take());
+                tokens.push(Token {
+                    text: String::from_utf8_lossy(bytes).into_owned(),
+                    special: true,
+                    p: token.token_probability(),
+                    t0_secs: at(data.t0),
+                    t1_secs: at(data.t1),
+                });
+                continue;
+            }
+            pending.push(bytes, token.token_probability(), at(data.t0), at(data.t1));
+            tokens.extend(pending.take_if_complete());
+        }
+        tokens.extend(pending.take());
+        let words = words_from_tokens(&tokens);
+        let confidence = confidence_of(&words);
+
         segments.push(Segment {
-            start_secs: segment.start_timestamp() as f64 / CENTISECONDS + offset_secs,
-            end_secs: segment.end_timestamp() as f64 / CENTISECONDS + offset_secs,
+            start_secs,
+            end_secs,
             text,
+            confidence,
+            no_speech: segment.no_speech_probability() as f64,
+            // The live pass has no token times, so its words would carry none; it keeps
+            // the score and drops the words.
+            words: if low_latency { Vec::new() } else { words },
         });
     }
 
@@ -362,7 +470,7 @@ impl Transcriber {
             name: speaker,
             samples,
         };
-        self.transcribe_tracks(&[track], &|_| {})?
+        self.transcribe_tracks(&[track], &|_| {}, None)?
             .pop()
             .ok_or_else(|| Error::Transcribe("no transcript came back".into()))
     }
@@ -392,9 +500,11 @@ impl Transcriber {
         &self,
         tracks: &[TrackAudio<'_>],
         on_progress: ProgressSink<'_>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TrackTranscript>> {
         let started = Instant::now();
         let rate = crate::TARGET_SAMPLE_RATE as f64;
+        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
 
         // Every track is scanned before any is decoded, so the total is known from the
         // first report and the bar never has to guess how much is left.
@@ -419,13 +529,12 @@ impl Transcriber {
             .map(|(start, end)| (end - start) as f64 / rate)
             .sum();
 
+        // Every worker gets the full thread count rather than a share of it (see
+        // `setup`). The threads only run the mel stage and whatever the backend leaves
+        // on the CPU, which is a sliver of the pass, and a worker configured differently
+        // from the sequential pass would be a worker that could decode differently from
+        // it. The transcript should not depend on how many tracks were decoded at once.
         let workers = self.options.parallel_tracks.clamp(1, to_do.len().max(1));
-        // Every worker gets the full thread count rather than a share of it. The
-        // threads only run the mel stage and whatever the backend leaves on the CPU,
-        // which is a sliver of the pass, and a worker configured differently from the
-        // sequential pass would be a worker that could decode differently from it. The
-        // transcript should not depend on how many tracks were decoded at once.
-        let threads = self.threads();
 
         let tally = Mutex::new(Tally::default());
         let report = |track: &str, done_delta: f64, finished: bool| {
@@ -452,7 +561,8 @@ impl Transcriber {
         let results: Vec<Mutex<Option<Result<TrackTranscript>>>> =
             tracks.iter().map(|_| Mutex::new(None)).collect();
 
-        let (context, options) = (&self.context, &self.options);
+        let context = &self.context;
+        let setup = decode_setup(&self.options, context, cancel);
         // Every track decodes on a state created for it and dropped after it. A reused
         // state is not a clean one: with the carried prompt cleared and the thread count
         // held equal, the second track through a state still came out a hundred-odd
@@ -462,6 +572,11 @@ impl Transcriber {
         // track, well under a second against a pass that takes a minute.
         let work = || {
             loop {
+                // A cancelled pass claims nothing more; the tracks in flight stop on
+                // their own within a token or an encoder pass.
+                if cancelled() {
+                    return;
+                }
                 let Some(&index) = to_do.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     return;
                 };
@@ -470,14 +585,9 @@ impl Transcriber {
                     .create_state()
                     .map_err(|e| Error::Transcribe(format!("failed to create a decode state: {e}")))
                     .and_then(|mut state| {
-                        transcribe_regions(
-                            &mut state,
-                            options,
-                            threads,
-                            track,
-                            &regions[index],
-                            &|secs| report(track.name, secs, false),
-                        )
+                        transcribe_regions(&mut state, &setup, track, &regions[index], &|secs| {
+                            report(track.name, secs, false)
+                        })
                     });
                 report(track.name, 0.0, true);
                 *results[index]
@@ -494,11 +604,21 @@ impl Transcriber {
                 for worker in 1..workers {
                     std::thread::Builder::new()
                         .name(format!("batch-transcribe-{worker}"))
-                        .spawn_scoped(scope, move || work())
+                        .spawn_scoped(scope, work)
                         .expect("spawning a batch worker thread");
                 }
                 work();
             });
+        }
+
+        // Checked before any track's error, so a cancel reads as a cancel even when a
+        // worker was cut off mid-call and reported that as its result.
+        if cancelled() {
+            tracing::info!(
+                elapsed_secs = started.elapsed().as_secs_f64(),
+                "batch pass cancelled"
+            );
+            return Err(Error::Cancelled);
         }
 
         let mut transcripts = Vec::with_capacity(tracks.len());
@@ -547,8 +667,7 @@ struct Tally {
 /// `on_region` is told how many seconds of speech each finished region held.
 fn transcribe_regions(
     state: &mut WhisperState,
-    options: &TranscribeOptions,
-    threads: i32,
+    setup: &DecodeSetup<'_>,
     track: TrackAudio<'_>,
     regions: &[(usize, usize)],
     on_region: &dyn Fn(f64),
@@ -560,10 +679,11 @@ fn transcribe_regions(
     let mut segments = Vec::new();
     for (start, end) in regions {
         let offset_secs = *start as f64 / rate;
+        // `decode` checks the cancel flag itself before it starts and whisper polls it
+        // while it runs, so there is nothing to check here between regions.
         segments.extend(decode(
             state,
-            options,
-            threads,
+            setup,
             &track.samples[*start..*end],
             offset_secs,
             false,
@@ -783,6 +903,7 @@ fn run_live(
                     start_secs: segment.start_secs,
                     end_secs: segment.end_secs,
                     text,
+                    confidence: segment.confidence,
                 };
                 if segments.send(live).is_err() {
                     // Nothing is listening any more.

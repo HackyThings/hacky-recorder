@@ -152,7 +152,15 @@ pub fn now_100ns() -> i64 {
 ///
 /// The returned [`WaveformReader`] carries live level data for this track while it
 /// records, and can be polled from any thread.
-pub fn spawn(config: CaptureConfig, origin_100ns: i64) -> Result<(CaptureHandle, TrackReady)> {
+///
+/// `paused` is shared by every track of a session: while it is set, the thread keeps
+/// polling the endpoint but writes silence in place of what it reads, so the recording
+/// stays continuous and every track pauses on the same instant.
+pub fn spawn(
+    config: CaptureConfig,
+    origin_100ns: i64,
+    paused: Arc<AtomicBool>,
+) -> Result<(CaptureHandle, TrackReady)> {
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
     let (ready_tx, ready_rx) = mpsc::channel::<std::result::Result<TrackReady, String>>();
@@ -160,7 +168,7 @@ pub fn spawn(config: CaptureConfig, origin_100ns: i64) -> Result<(CaptureHandle,
 
     let join = thread::Builder::new()
         .name(format!("capture-{name}"))
-        .spawn(move || run(config, origin_100ns, thread_stop, ready_tx))?;
+        .spawn(move || run(config, origin_100ns, thread_stop, paused, ready_tx))?;
 
     match ready_rx.recv() {
         Ok(Ok(ready)) => Ok((
@@ -273,6 +281,7 @@ fn run(
     config: CaptureConfig,
     origin_100ns: i64,
     stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
     ready: mpsc::Sender<std::result::Result<TrackReady, String>>,
 ) -> Result<CapturedTrack> {
     // The raw writer and the waveform monitor both need the endpoint's rate, so neither
@@ -369,7 +378,14 @@ fn run(
             // most of the time, so that allocated on most packets, on a thread that must
             // not be doing avoidable work. The timeline ignores the contents of a packet
             // marked silent and writes zeros itself, so this loses nothing.
-            if info.flags.silent {
+            //
+            // A paused session is recorded the same way: the endpoint keeps being read,
+            // so nothing queues up or drifts, and what was read is replaced with silence
+            // before anything downstream sees it. The timeline stays continuous, every
+            // track pauses on the same instant, and the live tap skips the windows as
+            // quiet. The packet keeps the driver's own `silent` flag, so the timeline's
+            // count of silent frames stays what the driver reported.
+            if info.flags.silent || paused.load(Ordering::Relaxed) {
                 mono.fill(0.0);
             }
             waveform.push(&mono);

@@ -84,11 +84,22 @@ To build the app yourself instead:
 ```
 
 Track rows on the left, transcript on the right. Add as many tracks as you like, name
-them, and point each at any input or output endpoint. **Copy** puts the transcript on the
-clipboard as plain text, live preview included. **Re-transcribe in full** runs the batch
-pass over every track and shows its progress as it goes; the batch model starts loading
+them, and point each at any input or output endpoint. **Pause** keeps the recording
+running but writes silence until **Resume**, so the file stays on the wall clock and the
+timestamps stay true. **Copy** puts the transcript on the clipboard as plain text, live
+preview included. **Re-transcribe in full** runs the batch pass over every track and shows
+its progress as it goes, with a **Cancel** beside the bar; the batch model starts loading
 in the background the moment a recording stops, so by the time it is clicked the wait is
-mostly the transcription itself.
+mostly the transcription itself. Words the model was unsure of get a dotted underline,
+with the score on hover.
+
+**View as…** shows the same transcript as Markdown, SRT or JSON without writing anything.
+The search box filters the transcript to matching lines. Clicking a speaker's name renames
+it, in the transcript files and the session manifest; the audio files keep their names.
+
+Under the track rows, **Sessions** lists every past session in the output folder. Click
+one to open its transcript; a session that was interrupted shows **Recover**, which
+rebuilds its WAVs, and a session with audio but no transcript just needs Re-transcribe.
 
 Or the command line:
 
@@ -113,14 +124,15 @@ cargo run -p hacky-cli -- recover recordings/session_2026-01-01_120000.session.j
 
 ## Configuration
 
-Everything is configured per run: command line flags for the CLI, and the fields in the
-window for the desktop app.
+The desktop app remembers its setup in `config.toml` in the working directory: the
+tracks (name, endpoint, device), the output folder, and the live-transcript checkbox. It
+writes the file itself whenever something changes and once more when Record is pressed,
+and reads it back on the next launch, so there is nothing to retype. A saved device that
+is no longer plugged in falls back to the system default and says so in the status line.
 
-`config.example.toml` sketches a settings file, but **nothing reads it yet** — there is no
-TOML dependency in the workspace and no loader behind it. It is a design note for a
-loader that has not been written, not a file you can create and have take effect. The
-`config.toml` name is gitignored ready for one, since endpoint names and output paths
-carry machine-specific detail.
+`config.example.toml` shows the shape, with placeholder device names. The real file is
+gitignored, since endpoint names and output paths carry machine-specific detail. The
+command line tool does not read it; it takes flags.
 
 ## Wear headphones
 
@@ -184,6 +196,39 @@ either way, so the words are the same whichever way it runs.
 Windows are cut at quiet points rather than on a fixed timer, and windows below a noise
 gate are never sent to the model, because Whisper reliably invents speech when handed
 silence and a loopback track is silent most of the time.
+
+### Confidence in the JSON
+
+The JSON transcript carries a score for every segment and every word. The desktop app
+always writes `<stem>.json` beside the Markdown, because the session list opens it.
+
+```json
+{
+  "speaker": "Track 1",
+  "start_secs": 12.4,
+  "end_secs": 15.1,
+  "text": "example words here",
+  "confidence": 0.93,
+  "no_speech": 0.02,
+  "words": [
+    { "text": "example", "start_secs": 12.4, "end_secs": 12.9, "confidence": 0.99 },
+    { "text": "words", "start_secs": 12.9, "end_secs": 13.3, "confidence": 0.81 },
+    { "text": "here", "start_secs": 13.3, "end_secs": 15.1, "confidence": 0.98 }
+  ]
+}
+```
+
+A word's `confidence` is the lowest probability among the tokens that make it up; a
+segment's is the geometric mean of its words; `no_speech` is the model's estimate that
+the window held no speech at all. These are Whisper's own token probabilities at the
+temperature that succeeded, which is a confidence, not a measured accuracy — nothing here
+has been scored against a reference transcript yet. See [FUTURE.md](FUTURE.md) for the
+harness that would.
+
+## Future work
+
+[FUTURE.md](FUTURE.md) lists the deferred features with enough research behind each to
+decide on later.
 
 ## Architecture
 

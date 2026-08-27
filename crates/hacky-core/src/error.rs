@@ -31,6 +31,10 @@ pub enum Error {
     #[error("transcription failed: {0}")]
     Transcribe(String),
 
+    /// A pass stopped because it was asked to, not because anything went wrong.
+    #[error("cancelled")]
+    Cancelled,
+
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }

@@ -55,6 +55,8 @@ pub struct LiveSegment {
     pub start_secs: f64,
     pub end_secs: f64,
     pub text: String,
+    /// The model's confidence in the line, 0 to 1. See [`crate::merge::confidence_of`].
+    pub confidence: f64,
 }
 
 struct Buffer {

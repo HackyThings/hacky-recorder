@@ -1,0 +1,324 @@
+//! The window's remembered setup: track rows, output folder, live checkbox.
+//!
+//! Kept in `config.toml` in the working directory — the same root `recordings/` and
+//! `models/` resolve against — and gitignored, because endpoint names and output paths
+//! tend to carry machine and account names. The app writes it itself whenever the setup
+//! changes, so it is a memory rather than a file anyone has to maintain, though it can
+//! be edited by hand between runs.
+//!
+//! Loading never fails. A missing file is the first run; an unreadable one is logged and
+//! treated as missing, since a setup that has to be retyped is a nuisance and a window
+//! that will not open is a bug.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use hacky_core::devices::Endpoint;
+
+/// File name, relative to the working directory.
+pub const CONFIG_FILE: &str = "config.toml";
+
+/// Written at the top of the file so nobody mistakes it for something to commit.
+const HEADER: &str = "# hacky-recorder local configuration. Machine-specific and gitignored; the app\n\
+# rewrites this whenever the setup in the window changes.\n\n";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub session: SessionConfig,
+    /// Absent from the file means "the default single track"; an explicit empty
+    /// `tracks = []` means no tracks, and is kept as such.
+    #[serde(default = "default_tracks")]
+    pub tracks: Vec<TrackConfig>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            session: SessionConfig::default(),
+            tracks: default_tracks(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionConfig {
+    /// Where finished recordings and transcripts are written. Relative paths resolve
+    /// against the working directory.
+    #[serde(default = "default_output_dir")]
+    pub output_dir: String,
+    /// Whether the live preview runs while recording.
+    #[serde(default = "default_live_transcript")]
+    pub live_transcript: bool,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            output_dir: default_output_dir(),
+            live_transcript: default_live_transcript(),
+        }
+    }
+}
+
+/// One row in the left pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackConfig {
+    /// Becomes the file name and the speaker label.
+    pub name: String,
+    /// `input` records a microphone; `output` records a playback endpoint via loopback.
+    pub endpoint: Endpoint,
+    /// Friendly endpoint name. Empty means the system default.
+    #[serde(default)]
+    pub device_name: String,
+}
+
+fn default_output_dir() -> String {
+    "recordings".to_string()
+}
+
+fn default_live_transcript() -> bool {
+    true
+}
+
+fn default_tracks() -> Vec<TrackConfig> {
+    vec![TrackConfig {
+        name: "Track 1".to_string(),
+        endpoint: Endpoint::Input,
+        device_name: String::new(),
+    }]
+}
+
+/// Suffix a config file that would not parse is moved to, so the next save cannot
+/// overwrite what the user typed.
+const BROKEN_SUFFIX: &str = "toml.broken";
+
+/// What a load produced: the config to use, and anything the window should say about it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Loaded {
+    pub config: AppConfig,
+    /// Set when the file could not be used and defaults were taken instead.
+    pub warning: Option<String>,
+}
+
+/// Read the config, falling back to defaults for anything missing or broken.
+#[cfg(test)]
+pub fn load(path: &Path) -> AppConfig {
+    load_with_warning(path).config
+}
+
+/// Read the config, and say so if it could not be used.
+///
+/// A file that does not parse is moved aside rather than left in place: the app saves on
+/// every change, and a save over a hand-edited file with one bad quote in it would
+/// replace everything the user typed with defaults. Moved aside, the text survives, the
+/// window says where it went, and the next save writes a fresh file beside it.
+pub fn load_with_warning(path: &Path) -> Loaded {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Loaded {
+                config: AppConfig::default(),
+                warning: None,
+            };
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not read config; using defaults");
+            return Loaded {
+                config: AppConfig::default(),
+                warning: Some(format!(
+                    "could not read {}: {error}; using the default setup",
+                    path.display()
+                )),
+            };
+        }
+    };
+
+    match toml::from_str(&text) {
+        Ok(config) => Loaded {
+            config,
+            warning: None,
+        },
+        Err(error) => {
+            let aside = path.with_extension(BROKEN_SUFFIX);
+            let moved = fs::rename(path, &aside);
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                moved_to = %aside.display(),
+                "could not parse config; using defaults"
+            );
+            let where_it_went = match moved {
+                Ok(()) => format!("it was moved to {}", aside.display()),
+                Err(rename_error) => format!("and it could not be moved aside: {rename_error}"),
+            };
+            Loaded {
+                config: AppConfig::default(),
+                warning: Some(format!(
+                    "{} could not be parsed ({error}); using the default setup — {where_it_went}",
+                    path.display()
+                )),
+            }
+        }
+    }
+}
+
+/// Write the config durably, via a temporary file and a rename.
+///
+/// The same shape as the session manifest's write: a reader sees either the previous
+/// file or the complete new one, never a half-written one.
+pub fn save(path: &Path, config: &AppConfig) -> std::io::Result<()> {
+    let body = toml::to_string_pretty(config).map_err(std::io::Error::other)?;
+
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir)?;
+    }
+
+    let temp_path = path.with_extension("toml.tmp");
+    {
+        let mut file = File::create(&temp_path)?;
+        file.write_all(HEADER.as_bytes())?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+    }
+    fs::rename(&temp_path, path)
+}
+
+#[tauri::command]
+pub fn load_config() -> Loaded {
+    load_with_warning(Path::new(CONFIG_FILE))
+}
+
+#[tauri::command]
+pub fn save_config(config: AppConfig) -> Result<(), String> {
+    save(Path::new(CONFIG_FILE), &config).map_err(|e| format!("could not save {CONFIG_FILE}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    /// A fresh directory per test, so tests can run in parallel.
+    fn scratch() -> PathBuf {
+        let index = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "hacky-recorder-config-test-{}-{index}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample() -> AppConfig {
+        AppConfig {
+            session: SessionConfig {
+                output_dir: "captures".to_string(),
+                live_transcript: false,
+            },
+            tracks: vec![
+                TrackConfig {
+                    name: "Track A".to_string(),
+                    endpoint: Endpoint::Input,
+                    device_name: "Desk Mic".to_string(),
+                },
+                TrackConfig {
+                    name: "Track B".to_string(),
+                    endpoint: Endpoint::Output,
+                    device_name: String::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn round_trips_through_a_file() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        save(&path, &sample()).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# hacky-recorder local configuration"));
+        assert!(
+            !dir.join("config.toml.tmp").exists(),
+            "temp file left behind"
+        );
+
+        assert_eq!(load(&path), sample());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_file_is_the_default() {
+        let dir = scratch();
+        assert_eq!(load(&dir.join("nope.toml")), AppConfig::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_file_is_the_default() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        fs::write(&path, "[session\noutput_dir = ").unwrap();
+        assert_eq!(load(&path), AppConfig::default());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unknown_tables_are_ignored() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        fs::write(
+            &path,
+            "[session]\noutput_dir = \"out\"\n\n[transcribe]\nmodel_path = \"models/x.bin\"\n\n\
+             [[tracks]]\nname = \"A\"\nendpoint = \"output\"\n",
+        )
+        .unwrap();
+
+        let config = load(&path);
+        assert_eq!(config.session.output_dir, "out");
+        assert!(
+            config.session.live_transcript,
+            "absent field takes its default"
+        );
+        assert_eq!(config.tracks.len(), 1);
+        assert_eq!(config.tracks[0].endpoint, Endpoint::Output);
+        assert_eq!(config.tracks[0].device_name, "");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn absent_tracks_fall_back_but_explicit_empty_stays_empty() {
+        let dir = scratch();
+
+        let absent = dir.join("absent.toml");
+        fs::write(&absent, "[session]\nlive_transcript = false\n").unwrap();
+        let config = load(&absent);
+        assert!(!config.session.live_transcript);
+        assert_eq!(config.tracks, default_tracks());
+
+        let empty = dir.join("empty.toml");
+        fs::write(&empty, "tracks = []\n").unwrap();
+        assert!(load(&empty).tracks.is_empty());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_is_one_input_track() {
+        let config = AppConfig::default();
+        assert_eq!(config.session.output_dir, "recordings");
+        assert!(config.session.live_transcript);
+        assert_eq!(config.tracks.len(), 1);
+        assert_eq!(config.tracks[0].endpoint, Endpoint::Input);
+    }
+}

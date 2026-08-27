@@ -1,5 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
+import { type Format, highlight } from "./highlight";
+
 /** How often to ask the backend for new waveform and transcript data. */
 const POLL_INTERVAL_MS = 100;
 /** Waveform points kept per track. At 100 points per second this is 30 seconds. */
@@ -23,6 +25,13 @@ const PAUSE_BREAK_GAP_SECS = 5.0 - 2 * 0.2;
 const BATCH_MODEL = "models/ggml-large-v3.bin";
 /** How long the Copy button says "Copied" before going back to "Copy". */
 const COPIED_FEEDBACK_MS = 1500;
+/**
+ * Below this a word is marked as one the model was unsure of. whisper.cpp's own colour
+ * mode puts its red band at roughly the same place.
+ */
+const UNSURE_BELOW = 0.5;
+/** How long after the last change the setup is written to config.toml. */
+const CONFIG_SAVE_DEBOUNCE_MS = 400;
 
 type Endpoint = "input" | "output";
 
@@ -43,16 +52,30 @@ interface WaveformUpdate {
   points: WaveformPoint[];
 }
 
+/** One word of a batch-transcribed segment, with the model's confidence in it. */
+interface Word {
+  text: string;
+  start_secs: number;
+  end_secs: number;
+  confidence: number;
+}
+
 interface TranscriptLine {
   track: string;
   start_secs: number;
   end_secs: number;
   text: string;
   provisional: boolean;
+  /** 0 to 1. The live pass has it too; only the batch pass has words. */
+  confidence: number;
+  /** How likely the window held no speech at all; high beside text means invented. */
+  no_speech: number;
+  words: Word[];
 }
 
 interface Poll {
   recording: boolean;
+  paused: boolean;
   elapsed_secs: number;
   waveforms: WaveformUpdate[];
   lines: TranscriptLine[];
@@ -68,6 +91,7 @@ interface FinishedSummary {
 }
 
 interface StopResult {
+  stem: string;
   output_dir: string;
   tracks: FinishedSummary[];
   lines: TranscriptLine[];
@@ -80,6 +104,31 @@ interface BatchProgress {
   fraction: number;
   tracks_done: number;
   track_count: number;
+}
+
+/** What is saved to config.toml. Field names are the file's. */
+interface AppConfig {
+  session: { output_dir: string; live_transcript: boolean };
+  tracks: { name: string; endpoint: Endpoint; device_name: string }[];
+}
+
+/** What loading the config produced, and anything worth saying about the file. */
+interface LoadedConfig {
+  config: AppConfig;
+  warning: string | null;
+}
+
+/** One past session found in the output folder. */
+interface SessionInfo {
+  stem: string;
+  started_at: string;
+  tracks: { name: string; device_name: string }[];
+  /** `<stem>.json` exists: the session can be opened and renamed. */
+  has_transcript: boolean;
+  /** Only `<stem>.md` exists (the command line's default): re-transcribe to open it. */
+  has_markdown: boolean;
+  needs_recovery: boolean;
+  wavs_present: boolean;
 }
 
 /** A row in the left pane, plus the waveform history the canvas draws from. */
@@ -97,10 +146,18 @@ interface Track {
    * blank or had surrounding whitespace.
    */
   recordingName?: string;
+  /**
+   * A saved device that was not present when the setup loaded. The row shows the system
+   * default meanwhile, but the name is kept so a save does not erase it — plug the
+   * device back in and the next launch finds it again. Cleared once the user picks
+   * something else for the row.
+   */
+  missingDevice?: { endpoint: Endpoint; name: string };
 }
 
 const els = {
   record: document.getElementById("record") as HTMLButtonElement,
+  pause: document.getElementById("pause") as HTMLButtonElement,
   elapsed: document.getElementById("elapsed") as HTMLElement,
   status: document.getElementById("status") as HTMLElement,
   live: document.getElementById("live") as HTMLInputElement,
@@ -108,12 +165,25 @@ const els = {
   addTrack: document.getElementById("add-track") as HTMLButtonElement,
   tracks: document.getElementById("tracks") as HTMLElement,
   transcript: document.getElementById("transcript") as HTMLElement,
+  transcriptTitle: document.getElementById("transcript-title") as HTMLElement,
+  search: document.getElementById("search") as HTMLInputElement,
+  searchCount: document.getElementById("search-count") as HTMLElement,
   retranscribe: document.getElementById("retranscribe") as HTMLButtonElement,
   reset: document.getElementById("reset") as HTMLButtonElement,
   copy: document.getElementById("copy") as HTMLButtonElement,
+  viewAs: document.getElementById("view-as") as HTMLButtonElement,
   progress: document.getElementById("progress") as HTMLElement,
   progressBar: document.getElementById("progress-bar") as HTMLElement,
   progressLabel: document.getElementById("progress-label") as HTMLElement,
+  cancel: document.getElementById("cancel") as HTMLButtonElement,
+  sessionsSection: document.getElementById("sessions-section") as HTMLDetailsElement,
+  sessions: document.getElementById("sessions") as HTMLElement,
+  sessionsCount: document.getElementById("sessions-count") as HTMLElement,
+  formatDialog: document.getElementById("format-dialog") as HTMLDialogElement,
+  formatTabs: Array.from(document.querySelectorAll<HTMLButtonElement>(".format-tab")),
+  formatBody: document.getElementById("format-body") as HTMLElement,
+  formatCopy: document.getElementById("format-copy") as HTMLButtonElement,
+  formatClose: document.getElementById("format-close") as HTMLButtonElement,
   template: document.getElementById("track-template") as HTMLTemplateElement,
 };
 
@@ -121,9 +191,18 @@ let devices: DeviceOption[] = [];
 let tracks: Track[] = [];
 let nextTrackId = 1;
 let recording = false;
+let paused = false;
+let transcribing = false;
 let pollTimer: number | undefined;
 let transcriptLines: TranscriptLine[] = [];
 let transcribeAvailable = false;
+/** The session the transcript pane is showing: just recorded, or opened from the list. */
+let subject: { stem: string; outputDir: string } | undefined;
+/** Whether the subject's WAVs are on disk, which is what a re-transcribe needs. */
+let subjectHasAudio = false;
+let sessions: SessionInfo[] = [];
+let searchQuery = "";
+let formatShown: Format = "markdown";
 
 function setStatus(message: string, isError = false): void {
   els.status.textContent = message;
@@ -189,6 +268,13 @@ function addTrack(name: string, preferred: Endpoint): Track {
     if (recording) return;
     tracks = tracks.filter((t) => t.id !== track.id);
     element.remove();
+    scheduleConfigSave();
+  });
+  nameInput.addEventListener("change", scheduleConfigSave);
+  deviceSelect.addEventListener("change", () => {
+    // A choice made by hand replaces whatever was saved, present or not.
+    track.missingDevice = undefined;
+    scheduleConfigSave();
   });
 
   els.tracks.appendChild(element);
@@ -246,13 +332,118 @@ function drawWaveform(track: Track): void {
   ctx.stroke();
 }
 
+/* Config ------------------------------------------------------------------------- */
+
 /**
- * Reset only means something when there is a transcript and nothing is recording. Copy
- * needs only the transcript: the preview is worth copying mid-recording too.
+ * The live setting as loaded, kept for builds without transcription: they force the
+ * checkbox off, and saving that would turn the preview off for the build that has it.
+ */
+let savedLiveTranscript = true;
+
+/** The setup as it stands in the window, in config.toml's shape. */
+function currentConfig(): AppConfig {
+  return {
+    session: {
+      output_dir: els.outputDir.value.trim() || "recordings",
+      live_transcript: transcribeAvailable ? els.live.checked : savedLiveTranscript,
+    },
+    tracks: tracks.map((track) => {
+      const [endpoint, deviceName] = track.deviceSelect.value.split(/:(.*)/s);
+      // A device that was saved but is not plugged in right now is still the device
+      // this row is for.
+      const kept =
+        !deviceName && track.missingDevice?.endpoint === endpoint ? track.missingDevice.name : "";
+      return {
+        name: track.nameInput.value.trim() || nextTrackName(),
+        endpoint: endpoint as Endpoint,
+        device_name: deviceName || kept,
+      };
+    }),
+  };
+}
+
+/** The lowest "Track N" no row is using. Loaded setups can hold any numbers. */
+function nextTrackName(): string {
+  const used = new Set(tracks.map((track) => track.nameInput.value.trim()));
+  let n = 1;
+  while (used.has(`Track ${n}`)) n++;
+  return `Track ${n}`;
+}
+
+let configSaveTimer: number | undefined;
+
+/** Write the setup soon. Debounced, because a select fires on every arrow key. */
+function scheduleConfigSave(): void {
+  if (configSaveTimer !== undefined) {
+    window.clearTimeout(configSaveTimer);
+  }
+  configSaveTimer = window.setTimeout(() => {
+    configSaveTimer = undefined;
+    void saveConfig();
+  }, CONFIG_SAVE_DEBOUNCE_MS);
+}
+
+async function saveConfig(): Promise<void> {
+  try {
+    await invoke("save_config", { config: currentConfig() });
+  } catch (error) {
+    // Worth knowing, not worth interrupting anything over.
+    console.warn("could not save config.toml:", error);
+  }
+}
+
+/** Rebuild the track rows and fields from a saved setup. */
+function applyConfig(config: AppConfig): void {
+  els.outputDir.value = config.session.output_dir;
+  savedLiveTranscript = config.session.live_transcript;
+  if (transcribeAvailable) {
+    els.live.checked = config.session.live_transcript;
+  }
+
+  for (const track of tracks) {
+    track.element.remove();
+  }
+  tracks = [];
+
+  const missing: string[] = [];
+  for (const saved of config.tracks) {
+    const track = addTrack(saved.name, saved.endpoint);
+    if (saved.device_name) {
+      const wanted = `${saved.endpoint}:${saved.device_name}`;
+      const exists = Array.from(track.deviceSelect.options).some((o) => o.value === wanted);
+      if (exists) {
+        track.deviceSelect.value = wanted;
+      } else {
+        // The endpoint is unplugged or renamed. Falling back silently would record the
+        // wrong device without a word, so the row is kept but the fact is said — and
+        // the name is remembered, so the setup survives the device being away.
+        track.missingDevice = { endpoint: saved.endpoint, name: saved.device_name };
+        missing.push(`${saved.name} (${saved.device_name})`);
+      }
+    }
+  }
+  if (tracks.length === 0) {
+    addTrack(nextTrackName(), "input");
+  }
+  if (missing.length > 0) {
+    setStatus(`saved device not found, using the system default for: ${missing.join(", ")}`);
+  }
+}
+
+/* Transcript --------------------------------------------------------------------- */
+
+/**
+ * Reset only means something when there is a transcript and nothing is recording. The
+ * rest need only the transcript: the preview is worth copying and searching mid-recording.
  */
 function updateActionAvailability(): void {
-  els.reset.disabled = recording || transcriptLines.length === 0;
-  els.copy.disabled = transcriptLines.length === 0;
+  const empty = transcriptLines.length === 0;
+  els.reset.disabled = recording || transcribing || empty;
+  els.copy.disabled = empty;
+  els.viewAs.disabled = empty;
+  els.search.disabled = empty;
+  els.retranscribe.disabled =
+    recording || transcribing || !transcribeAvailable || subject === undefined || !subjectHasAudio;
 }
 
 /**
@@ -281,8 +472,9 @@ function groupBlocks(lines: TranscriptLine[]): TranscriptLine[] {
     if (continues) {
       previous.text = `${previous.text} ${line.text}`;
       previous.end_secs = line.end_secs;
+      previous.words = previous.words.concat(line.words);
     } else {
-      blocks.push({ ...line });
+      blocks.push({ ...line, words: [...line.words] });
     }
   }
   return blocks;
@@ -330,27 +522,137 @@ async function writeClipboard(text: string): Promise<void> {
   }
 }
 
-let copiedTimer: number | undefined;
+const copiedTimers = new Map<HTMLButtonElement, number>();
 
-async function copyTranscript(): Promise<void> {
-  if (transcriptLines.length === 0) return;
-
+/** Copy, and say so on the button itself, which is where the eye is, and only briefly. */
+async function copyWithFeedback(button: HTMLButtonElement, text: string): Promise<void> {
   try {
-    await writeClipboard(transcriptText());
+    await writeClipboard(text);
   } catch (error) {
     setStatus(`could not copy: ${error}`, true);
     return;
   }
 
-  // Say so on the button itself, which is where the eye is, and only briefly.
-  els.copy.textContent = "Copied";
-  if (copiedTimer !== undefined) {
-    window.clearTimeout(copiedTimer);
+  button.textContent = "Copied";
+  const previous = copiedTimers.get(button);
+  if (previous !== undefined) {
+    window.clearTimeout(previous);
   }
-  copiedTimer = window.setTimeout(() => {
-    els.copy.textContent = "Copy";
-    copiedTimer = undefined;
-  }, COPIED_FEEDBACK_MS);
+  copiedTimers.set(
+    button,
+    window.setTimeout(() => {
+      button.textContent = "Copy";
+      copiedTimers.delete(button);
+    }, COPIED_FEEDBACK_MS),
+  );
+}
+
+async function copyTranscript(): Promise<void> {
+  if (transcriptLines.length === 0) return;
+  await copyWithFeedback(els.copy, transcriptText());
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Wrap every match of the search query in `<mark>`. Returns nodes, never HTML strings. */
+function withMatches(text: string): (Node | string)[] {
+  if (!searchQuery) return [text];
+  const pattern = new RegExp(escapeRegExp(searchQuery), "gi");
+  const parts: (Node | string)[] = [];
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    const index = match.index ?? 0;
+    if (index > last) parts.push(text.slice(last, index));
+    const mark = document.createElement("mark");
+    mark.textContent = match[0];
+    parts.push(mark);
+    last = index + match[0].length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return parts;
+}
+
+/**
+ * Render a block's text. With word scores, each word is its own span so the ones the
+ * model was unsure of can be marked; without them (the live preview, older files) it is
+ * one run of text.
+ */
+function renderText(block: TranscriptLine, into: HTMLElement): void {
+  if (block.words.length === 0) {
+    into.append(...withMatches(block.text));
+    return;
+  }
+
+  block.words.forEach((word, index) => {
+    const span = document.createElement("span");
+    if (word.confidence < UNSURE_BELOW) {
+      span.className = "unsure";
+      span.title = `${Math.round(word.confidence * 100)}% sure`;
+    }
+    span.append(...withMatches(word.text));
+    into.appendChild(span);
+    if (index < block.words.length - 1) {
+      into.append(" ");
+    }
+  });
+}
+
+/** Turn a speaker label into an input; Enter or blur applies, Escape abandons. */
+function startRename(speakerEl: HTMLElement, from: string): void {
+  if (recording || transcribing) return;
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "speaker-input";
+  input.value = from;
+  input.spellcheck = false;
+  speakerEl.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const finish = async (apply: boolean) => {
+    if (done) return;
+    done = true;
+    const to = input.value.trim();
+    if (apply && to && to !== from) {
+      await renameSpeaker(from, to);
+    }
+    renderTranscript();
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") void finish(true);
+    if (event.key === "Escape") void finish(false);
+  });
+  input.addEventListener("blur", () => void finish(true));
+}
+
+async function renameSpeaker(from: string, to: string): Promise<void> {
+  if (transcriptLines.some((line) => line.track === to)) {
+    setStatus(`there is already a speaker called ${to}`, true);
+    return;
+  }
+
+  // The files on disk first, so the window never shows a name the transcript does not
+  // have. A preview with nothing written yet has no files to rewrite, which is fine.
+  if (subject) {
+    try {
+      await invoke("rename_speaker", { from, to });
+    } catch (error) {
+      setStatus(String(error), true);
+      return;
+    }
+  }
+
+  for (const line of transcriptLines) {
+    if (line.track === from) line.track = to;
+  }
+  for (const track of tracks) {
+    if (track.recordingName === from) track.recordingName = to;
+  }
+  setStatus(`renamed ${from} to ${to}`);
 }
 
 function renderTranscript(): void {
@@ -358,15 +660,36 @@ function renderTranscript(): void {
 
   if (transcriptLines.length === 0) {
     els.transcript.innerHTML = '<p class="empty">Nothing yet.</p>';
+    els.searchCount.textContent = "";
     return;
   }
 
   const atBottom =
     els.transcript.scrollHeight - els.transcript.scrollTop - els.transcript.clientHeight < 40;
 
-  const blocks = groupBlocks(transcriptLines);
+  let blocks = groupBlocks(transcriptLines);
+  if (searchQuery) {
+    const needle = searchQuery.toLowerCase();
+    blocks = blocks.filter(
+      (block) =>
+        block.text.toLowerCase().includes(needle) || block.track.toLowerCase().includes(needle),
+    );
+    const matches = blocks.reduce(
+      (count, block) =>
+        count + (block.text.toLowerCase().split(needle).length - 1),
+      0,
+    );
+    els.searchCount.textContent = `${matches} match${matches === 1 ? "" : "es"}`;
+  } else {
+    els.searchCount.textContent = "";
+  }
 
   els.transcript.innerHTML = "";
+  if (blocks.length === 0) {
+    els.transcript.innerHTML = '<p class="empty">No matches.</p>';
+    return;
+  }
+
   for (const line of blocks) {
     const block = document.createElement("div");
     block.className = line.provisional ? "line provisional" : "line";
@@ -374,9 +697,11 @@ function renderTranscript(): void {
     const head = document.createElement("div");
     head.className = "line-head";
 
-    const speaker = document.createElement("span");
-    speaker.className = "speaker";
-    speaker.textContent = line.track;
+    const speaker = document.createElement("button");
+    speaker.className = "speaker link";
+    speaker.title = "Rename this speaker";
+    speaker.append(...withMatches(line.track));
+    speaker.addEventListener("click", () => startRename(speaker, line.track));
 
     const time = document.createElement("span");
     time.className = "time";
@@ -386,17 +711,193 @@ function renderTranscript(): void {
 
     const text = document.createElement("div");
     text.className = "text";
-    text.textContent = line.text;
+    renderText(line, text);
 
     block.append(head, text);
     els.transcript.appendChild(block);
   }
 
   // Follow along while recording, but do not yank the view if the user scrolled up.
-  if (atBottom) {
+  if (atBottom && !searchQuery) {
     els.transcript.scrollTop = els.transcript.scrollHeight;
   }
 }
+
+/* Format viewer ------------------------------------------------------------------ */
+
+/** Which render is the latest one asked for; an older one landing later is dropped. */
+let formatRequest = 0;
+
+async function showFormat(format: Format): Promise<void> {
+  formatShown = format;
+  const request = ++formatRequest;
+  for (const tab of els.formatTabs) {
+    tab.classList.toggle("active", tab.dataset.format === format);
+  }
+  els.formatBody.textContent = "Rendering…";
+  try {
+    const text = await invoke<string>("render_transcript", {
+      lines: transcriptLines,
+      format,
+      title: subject?.stem ?? "transcript",
+    });
+    // Two quick tab clicks send two renders; only the one for the tab now shown may
+    // paint, whichever order they return in.
+    if (request !== formatRequest) return;
+    els.formatBody.innerHTML = highlight(format, text);
+  } catch (error) {
+    if (request !== formatRequest) return;
+    els.formatBody.textContent = String(error);
+  }
+}
+
+function openFormatDialog(): void {
+  if (transcriptLines.length === 0) return;
+  els.formatDialog.showModal();
+  void showFormat(formatShown);
+}
+
+async function copyFormat(): Promise<void> {
+  // From the rendered text, not the highlighted HTML.
+  await copyWithFeedback(els.formatCopy, els.formatBody.textContent ?? "");
+}
+
+/* Sessions ----------------------------------------------------------------------- */
+
+function sessionWhen(info: SessionInfo): string {
+  const date = new Date(info.started_at);
+  if (Number.isNaN(date.getTime())) return info.stem;
+  return date.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function renderSessions(): void {
+  els.sessions.innerHTML = "";
+  els.sessionsCount.textContent = sessions.length === 0 ? "" : String(sessions.length);
+
+  if (sessions.length === 0) {
+    els.sessions.innerHTML = '<p class="empty">No sessions in this folder yet.</p>';
+    return;
+  }
+
+  for (const info of sessions) {
+    const row = document.createElement("div");
+    row.className = "session";
+    if (subject?.stem === info.stem) row.classList.add("open");
+    if (recording || transcribing) row.classList.add("disabled");
+
+    const when = document.createElement("div");
+    when.className = "session-when";
+    when.textContent = sessionWhen(info);
+
+    const names = document.createElement("div");
+    names.className = "session-tracks";
+    names.textContent = info.tracks.map((t) => t.name).join(", ");
+    names.title = info.tracks.map((t) => `${t.name}: ${t.device_name}`).join("\n");
+
+    const badges = document.createElement("div");
+    badges.className = "session-badges";
+    if (info.needs_recovery) {
+      const recover = document.createElement("button");
+      recover.className = "small";
+      recover.textContent = "Recover";
+      recover.title = "Rebuild the WAV files from the raw stream this session left behind";
+      recover.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void recoverSession(info);
+      });
+      badges.appendChild(recover);
+    } else if (!info.wavs_present) {
+      badges.appendChild(badge("no audio", ""));
+    }
+    if (info.has_transcript) {
+      badges.appendChild(badge("transcript", "good"));
+    } else if (info.has_markdown) {
+      badges.appendChild(badge("markdown only", "warn"));
+    } else if (info.wavs_present) {
+      badges.appendChild(badge("not transcribed", "warn"));
+    }
+
+    row.append(when, names, badges);
+    row.addEventListener("click", () => void openSession(info));
+    els.sessions.appendChild(row);
+  }
+}
+
+function badge(text: string, kind: string): HTMLElement {
+  const el = document.createElement("span");
+  el.className = kind ? `badge ${kind}` : "badge";
+  el.textContent = text;
+  return el;
+}
+
+async function refreshSessions(): Promise<void> {
+  try {
+    sessions = await invoke<SessionInfo[]>("list_sessions", {
+      outputDir: els.outputDir.value.trim() || "recordings",
+    });
+  } catch (error) {
+    sessions = [];
+    console.warn("could not list sessions:", error);
+  }
+  renderSessions();
+}
+
+async function openSession(info: SessionInfo): Promise<void> {
+  if (recording || transcribing) return;
+  if (!info.wavs_present && !info.has_transcript) {
+    setStatus("that session has neither audio nor a transcript to open", true);
+    return;
+  }
+
+  try {
+    const lines = await invoke<TranscriptLine[]>("open_session", {
+      outputDir: els.outputDir.value.trim() || "recordings",
+      stem: info.stem,
+    });
+    subject = { stem: info.stem, outputDir: els.outputDir.value.trim() || "recordings" };
+    subjectHasAudio = info.wavs_present;
+    transcriptLines = lines;
+    searchQuery = "";
+    els.search.value = "";
+    els.transcriptTitle.textContent = info.stem;
+    renderTranscript();
+    renderSessions();
+    if (info.has_transcript) {
+      setStatus(`opened ${info.stem}`);
+    } else if (info.has_markdown) {
+      setStatus(
+        `opened ${info.stem}; its transcript is Markdown only, Re-transcribe to load it here`,
+      );
+    } else {
+      setStatus(`opened ${info.stem}; no transcript yet, Re-transcribe will make one`);
+    }
+  } catch (error) {
+    setStatus(String(error), true);
+  }
+}
+
+async function recoverSession(info: SessionInfo): Promise<void> {
+  if (recording || transcribing) return;
+  setStatus(`recovering ${info.stem}…`);
+  try {
+    const written = await invoke<string[]>("recover_session", {
+      outputDir: els.outputDir.value.trim() || "recordings",
+      stem: info.stem,
+    });
+    setStatus(`recovered ${written.length} track(s) for ${info.stem}`);
+  } catch (error) {
+    setStatus(String(error), true);
+  }
+  await refreshSessions();
+}
+
+/* Recording ---------------------------------------------------------------------- */
 
 async function tick(): Promise<void> {
   try {
@@ -404,6 +905,10 @@ async function tick(): Promise<void> {
     if (!state.recording) return;
 
     els.elapsed.textContent = formatTime(state.elapsed_secs);
+    if (state.paused !== paused) {
+      paused = state.paused;
+      showPaused();
+    }
 
     for (const update of state.waveforms) {
       const track = tracks.find((t) => t.recordingName === update.name);
@@ -421,6 +926,31 @@ async function tick(): Promise<void> {
     }
   } catch (error) {
     setStatus(String(error), true);
+  }
+}
+
+function showPaused(): void {
+  els.pause.textContent = paused ? "Resume" : "Pause";
+  els.record.classList.toggle("paused", paused);
+  if (paused) {
+    setStatus("paused — recording silence until resumed");
+  } else if (recording) {
+    setStatus(els.live.checked ? "recording, live transcript on" : "recording");
+  }
+}
+
+async function togglePause(): Promise<void> {
+  if (!recording) return;
+  // The poll is the only thing that sets `paused`: flipping it here as well raced a
+  // poll already in flight, which carried the old state back and flickered the button.
+  // The next tick, at most 100 ms away, reflects the change.
+  els.pause.disabled = true;
+  try {
+    await invoke(paused ? "resume_session" : "pause_session");
+  } catch (error) {
+    setStatus(String(error), true);
+  } finally {
+    els.pause.disabled = false;
   }
 }
 
@@ -443,6 +973,9 @@ async function startRecording(): Promise<void> {
     return;
   }
 
+  // The setup that is about to record is the one worth keeping.
+  await saveConfig();
+
   try {
     await invoke("start_session", {
       tracks: setups,
@@ -459,8 +992,15 @@ async function startRecording(): Promise<void> {
   }
 
   recording = true;
+  paused = false;
+  subject = undefined;
+  subjectHasAudio = false;
   transcriptLines = [];
+  searchQuery = "";
+  els.search.value = "";
+  els.transcriptTitle.textContent = "";
   renderTranscript();
+  renderSessions();
   for (const track of tracks) {
     track.points = [];
     track.nameInput.disabled = true;
@@ -468,9 +1008,11 @@ async function startRecording(): Promise<void> {
   }
   els.record.textContent = "Stop";
   els.record.classList.add("recording");
+  els.pause.hidden = false;
+  els.pause.textContent = "Pause";
   els.addTrack.disabled = true;
   els.live.disabled = true;
-  els.retranscribe.disabled = true;
+  els.outputDir.disabled = true;
   setStatus(els.live.checked ? "recording, live transcript on" : "recording");
 
   pollTimer = window.setInterval(tick, POLL_INTERVAL_MS);
@@ -489,32 +1031,37 @@ async function stopRecording(): Promise<void> {
       // the load when it is clicked.
       batchModel: BATCH_MODEL,
     });
+    subject = { stem: result.stem, outputDir: result.output_dir };
+    subjectHasAudio = true;
+    els.transcriptTitle.textContent = result.stem;
     // The poll timer is already stopped, so the preview lines produced during shutdown
     // arrive with the stop result instead.
     if (result.lines.length > 0) {
       transcriptLines.push(...result.lines);
-      renderTranscript();
     }
     const total = result.tracks.reduce((max, t) => Math.max(max, t.duration_secs), 0);
     setStatus(`saved ${result.tracks.length} track(s), ${formatTime(total)}, to ${result.output_dir}`);
-    els.retranscribe.disabled = !transcribeAvailable;
   } catch (error) {
     setStatus(String(error), true);
   }
 
   recording = false;
+  paused = false;
   for (const track of tracks) {
     track.nameInput.disabled = false;
     track.deviceSelect.disabled = false;
   }
   els.record.textContent = "Record";
-  els.record.classList.remove("recording");
+  els.record.classList.remove("recording", "paused");
+  els.pause.hidden = true;
   els.addTrack.disabled = false;
-  updateActionAvailability();
+  els.outputDir.disabled = false;
   // Not unconditionally: a build without transcription support disables this at startup,
   // and re-enabling it here let the user tick a box that makes the next Record fail after
   // the session had already started.
   els.live.disabled = !transcribeAvailable;
+  renderTranscript();
+  await refreshSessions();
 }
 
 /**
@@ -525,7 +1072,7 @@ async function stopRecording(): Promise<void> {
  * the one stopping is about to write.
  */
 async function resetTranscript(): Promise<void> {
-  if (recording) return;
+  if (recording || transcribing) return;
 
   try {
     await invoke("reset_transcript");
@@ -535,11 +1082,15 @@ async function resetTranscript(): Promise<void> {
   }
 
   transcriptLines = [];
+  subject = undefined;
+  subjectHasAudio = false;
+  els.transcriptTitle.textContent = "";
   renderTranscript();
-  // Nothing left to re-transcribe: the summary it worked from is gone.
-  els.retranscribe.disabled = true;
+  renderSessions();
   setStatus("transcript cleared; the recordings are still on disk");
 }
+
+/* Batch pass --------------------------------------------------------------------- */
 
 /** Draw one batch-pass report on the bar under the transcript header. */
 function showProgress(progress: BatchProgress): void {
@@ -572,11 +1123,15 @@ function hideProgress(): void {
   els.progress.classList.remove("indeterminate");
   els.progressBar.style.width = "0";
   els.progressLabel.textContent = "";
+  els.cancel.disabled = false;
+  els.cancel.textContent = "Cancel";
 }
 
 async function retranscribe(): Promise<void> {
-  els.retranscribe.disabled = true;
-  els.reset.disabled = true;
+  if (transcribing || subject === undefined) return;
+  transcribing = true;
+  updateActionAvailability();
+  renderSessions();
   setStatus("transcribing every track in full");
 
   // Progress arrives over a channel while the command runs, since the command itself
@@ -586,24 +1141,42 @@ async function retranscribe(): Promise<void> {
   showProgress({ stage: "loading", track: "", fraction: 0, tracks_done: 0, track_count: 0 });
 
   try {
-    const lines = await invoke<TranscriptLine[]>("transcribe_last", {
+    const lines = await invoke<TranscriptLine[] | null>("transcribe_last", {
       model: BATCH_MODEL,
-      formats: ["markdown"],
+      formats: ["markdown", "json"],
       onProgress,
     });
-    // The batch pass replaces the live text rather than appending to it: it saw each
-    // track whole, so it is strictly better informed than the windowed preview.
-    transcriptLines = lines;
-    renderTranscript();
-    setStatus("transcript complete");
+    if (lines === null) {
+      // Cancelled. Whatever was on screen stays: the live preview, or the previous batch.
+      setStatus("re-transcribe cancelled, current text kept");
+    } else {
+      // The batch pass replaces the live text rather than appending to it: it saw each
+      // track whole, so it is strictly better informed than the windowed preview.
+      transcriptLines = lines;
+      setStatus("transcript complete");
+    }
   } catch (error) {
     setStatus(String(error), true);
   } finally {
+    transcribing = false;
     hideProgress();
-    els.retranscribe.disabled = false;
-    updateActionAvailability();
+    renderTranscript();
+    await refreshSessions();
   }
 }
+
+async function cancelTranscribe(): Promise<void> {
+  if (!transcribing) return;
+  els.cancel.disabled = true;
+  els.cancel.textContent = "Cancelling…";
+  try {
+    await invoke("cancel_transcribe");
+  } catch (error) {
+    setStatus(String(error), true);
+  }
+}
+
+/* Startup ------------------------------------------------------------------------ */
 
 async function main(): Promise<void> {
   try {
@@ -625,18 +1198,51 @@ async function main(): Promise<void> {
     els.live.title = "This build has no transcription support.";
   }
 
-  // One track to start. Adding more is a click, and guessing at a second one just makes
-  // something to delete.
-  addTrack(`Track ${nextTrackId}`, "input");
+  // The last setup, or one track to start with. Adding more is a click, and guessing at
+  // a second one just makes something to delete.
+  try {
+    const loaded = await invoke<LoadedConfig>("load_config");
+    applyConfig(loaded.config);
+    if (loaded.warning) {
+      // Said after applyConfig, which may have set a milder status of its own: a file
+      // that could not be used is the thing to know.
+      setStatus(loaded.warning, true);
+    }
+  } catch (error) {
+    console.warn("could not load config.toml:", error);
+    addTrack(nextTrackName(), "input");
+  }
 
-  els.addTrack.addEventListener("click", () => addTrack(`Track ${nextTrackId}`, "input"));
+  els.addTrack.addEventListener("click", () => {
+    addTrack(nextTrackName(), "input");
+    scheduleConfigSave();
+  });
+  els.live.addEventListener("change", scheduleConfigSave);
+  els.outputDir.addEventListener("change", () => {
+    scheduleConfigSave();
+    void refreshSessions();
+  });
   els.record.addEventListener("click", () => (recording ? stopRecording() : startRecording()));
+  els.pause.addEventListener("click", togglePause);
   els.retranscribe.addEventListener("click", retranscribe);
+  els.cancel.addEventListener("click", cancelTranscribe);
   els.reset.addEventListener("click", resetTranscript);
   els.copy.addEventListener("click", copyTranscript);
+  els.viewAs.addEventListener("click", openFormatDialog);
+  els.formatClose.addEventListener("click", () => els.formatDialog.close());
+  els.formatCopy.addEventListener("click", copyFormat);
+  for (const tab of els.formatTabs) {
+    tab.addEventListener("click", () => void showFormat(tab.dataset.format as Format));
+  }
+  els.search.addEventListener("input", () => {
+    searchQuery = els.search.value.trim();
+    renderTranscript();
+  });
   window.addEventListener("resize", () => tracks.forEach(drawWaveform));
 
   tracks.forEach(drawWaveform);
+  renderTranscript();
+  await refreshSessions();
 }
 
 main();

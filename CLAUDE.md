@@ -35,6 +35,13 @@ crates/hacky-core/     the library. no UI, no Tauri
   writer.rs            WAV output
   session.rs           running N tracks as one recording
 crates/hacky-cli/      thin command line front end
+src-tauri/             the desktop app
+  src/lib.rs           the commands the window calls
+  src/config.rs        config.toml load/save
+src/                   the window itself, TypeScript
+  main.ts              all of the UI logic
+  highlight.ts         syntax colouring for the format viewer
+  styles.css
 ```
 
 `timeline.rs`, `merge.rs`, `monitor.rs`, `resample.rs`, `live.rs` and `writer.rs` carry no
@@ -114,6 +121,15 @@ an authoritative batch pass over each complete track once recording stops. Whisp
 conditions on text it has already produced, so a whole track in one pass beats the same
 audio in slices. The batch result replaces the live text.
 
+**A pause is recorded as silence.** The capture loop zeroes every packet while paused,
+at the same spot it zeroes the driver's silent buffers, so the timeline stays continuous
+and the file stays on the wall clock. Do not cut paused time out; that needs an offset in
+every track's placement and breaks the one invariant the timeline exists to keep.
+
+**Every track decodes on a fresh state.** Reusing a whisper state for the next track
+changed that track's words, measured, even with the carried prompt cleared. A state per
+track makes the transcript independent of track order and worker count.
+
 **Tests must not need a sound card or a GPU.** Anything worth testing belongs in the
 platform-free modules and gets exercised with synthetic data.
 
@@ -132,8 +148,9 @@ Check every one of these before committing, and again before any push:
 - No real `config.toml`. Only `config.example.toml` is committed
 - No recordings, transcripts, model weights, or log files
 
-`config.toml` holds anything machine-specific. The committed template is
-`config.example.toml`.
+`config.toml` holds anything machine-specific — the desktop app writes it itself, with
+the endpoint names it was pointed at. The committed template is `config.example.toml`,
+with placeholder names only.
 
 ## Pushing
 

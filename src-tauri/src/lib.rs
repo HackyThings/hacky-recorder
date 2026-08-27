@@ -5,8 +5,11 @@
 //! UI draws. Everything that matters lives in `hacky-core`, which is also why the CLI and
 //! this app cannot drift apart.
 
-use std::path::PathBuf;
+mod config;
+
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 use serde::{Deserialize, Serialize};
@@ -15,8 +18,10 @@ use tauri::ipc::Channel;
 
 use hacky_core::devices::{self, Endpoint};
 use hacky_core::live::LiveSegment;
+use hacky_core::merge::{LabeledSegment, TranscriptFormat, Word};
 use hacky_core::monitor::WaveformPoint;
-use hacky_core::session::{Session, SessionConfig, SessionSummary};
+use hacky_core::session::{Session, SessionConfig};
+use hacky_core::stream::{self, SessionManifest};
 
 /// One row in the left pane.
 #[derive(Debug, Clone, Deserialize)]
@@ -40,7 +45,9 @@ pub struct WaveformUpdate {
     pub points: Vec<WaveformPoint>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// One line of transcript as the window shows it. Goes both ways: the window hands its
+/// lines back to [`render_transcript`], so this deserializes too.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptLine {
     pub track: String,
     pub start_secs: f64,
@@ -51,11 +58,66 @@ pub struct TranscriptLine {
     pub text: String,
     /// True while this came from the live pass and may still be replaced.
     pub provisional: bool,
+    /// The model's confidence in the line, 0 to 1.
+    #[serde(default = "one")]
+    pub confidence: f64,
+    /// How likely the model thought the window held no speech at all, 0 to 1. High
+    /// beside text is the signature of a hallucination.
+    #[serde(default)]
+    pub no_speech: f64,
+    /// Per-word scores and times. Only the batch pass produces these.
+    #[serde(default)]
+    pub words: Vec<Word>,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+impl TranscriptLine {
+    fn from_live(segment: LiveSegment) -> Self {
+        Self {
+            track: segment.track,
+            start_secs: segment.start_secs,
+            end_secs: segment.end_secs,
+            text: segment.text,
+            provisional: true,
+            confidence: segment.confidence,
+            no_speech: 0.0,
+            words: Vec::new(),
+        }
+    }
+
+    fn from_labeled(segment: LabeledSegment) -> Self {
+        Self {
+            track: segment.speaker,
+            start_secs: segment.start_secs,
+            end_secs: segment.end_secs,
+            text: segment.text,
+            provisional: false,
+            confidence: segment.confidence,
+            no_speech: segment.no_speech,
+            words: segment.words,
+        }
+    }
+
+    fn into_labeled(self) -> LabeledSegment {
+        LabeledSegment {
+            speaker: self.track,
+            start_secs: self.start_secs,
+            end_secs: self.end_secs,
+            text: self.text,
+            confidence: self.confidence,
+            no_speech: self.no_speech,
+            words: self.words,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Poll {
     pub recording: bool,
+    pub paused: bool,
     pub elapsed_secs: f64,
     pub waveforms: Vec<WaveformUpdate>,
     pub lines: Vec<TranscriptLine>,
@@ -63,6 +125,7 @@ pub struct Poll {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StopResult {
+    pub stem: String,
     pub output_dir: String,
     pub tracks: Vec<FinishedSummary>,
     /// Preview lines produced while the live pass was shutting down. The UI's poll timer
@@ -96,15 +159,87 @@ pub struct BatchProgressEvent {
     pub track_count: usize,
 }
 
+/// One session found in the output folder.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    pub stem: String,
+    pub started_at: String,
+    pub tracks: Vec<SessionTrackInfo>,
+    /// `<stem>.json` exists, so the session can be opened without transcribing.
+    pub has_transcript: bool,
+    /// `<stem>.md` exists. Without the JSON — the command line writes Markdown alone by
+    /// default — the window cannot open or rename it, only re-transcribe it.
+    pub has_markdown: bool,
+    /// A raw stream file is still beside the manifest: the session did not stop cleanly
+    /// (or was kept on purpose) and the WAVs may be missing or short.
+    pub needs_recovery: bool,
+    /// Every track's WAV is present, so the session can be transcribed.
+    pub wavs_present: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionTrackInfo {
+    pub name: String,
+    pub device_name: String,
+}
+
+/// What the batch pass works on: a session's tracks by name and WAV file.
+///
+/// No samples. The WAV was written seconds ago, is already at the target rate, and the
+/// read is trivial next to a minute of decoding — while holding hundreds of megabytes
+/// of samples across the model load was not. This shape is also what a session opened
+/// from the list produces, so both go through the same pass.
+#[derive(Debug, Clone)]
+struct BatchSubject {
+    stem: String,
+    output_dir: PathBuf,
+    tracks: Vec<SubjectTrack>,
+}
+
+#[derive(Debug, Clone)]
+struct SubjectTrack {
+    name: String,
+    wav_path: PathBuf,
+}
+
+impl BatchSubject {
+    fn from_manifest(manifest: &SessionManifest, output_dir: &Path) -> Self {
+        Self {
+            stem: manifest.stem.clone(),
+            output_dir: output_dir.to_path_buf(),
+            tracks: manifest
+                .tracks
+                .iter()
+                .map(|track| SubjectTrack {
+                    name: track.name.clone(),
+                    // The WAV sits beside the raw file it was made from, under the same
+                    // name; this is how the session itself derives it.
+                    wav_path: output_dir.join(&track.raw_file).with_extension("wav"),
+                })
+                .collect(),
+        }
+    }
+
+    fn transcript_path(&self) -> PathBuf {
+        self.output_dir.join(&self.stem).with_extension("json")
+    }
+}
+
 /// Everything the window needs to remember between commands.
 #[derive(Default)]
 pub struct AppState {
     session: Mutex<Option<Session>>,
     live: Mutex<Option<Receiver<LiveSegment>>>,
     live_pass: Mutex<Option<LivePassHandle>>,
-    last_summary: Mutex<Option<SessionSummary>>,
+    /// The session the transcript pane is about: the one just recorded, or one opened
+    /// from the list.
+    subject: Mutex<Option<BatchSubject>>,
     #[cfg_attr(not(feature = "transcribe"), allow(dead_code))]
     batch: Mutex<BatchModel>,
+    /// Set by [`cancel_transcribe`], read by the running pass. Never locked, so a cancel
+    /// cannot be blocked by the pass it is cancelling.
+    #[cfg_attr(not(feature = "transcribe"), allow(dead_code))]
+    cancel_batch: AtomicBool,
 }
 
 /// The batch model, held between passes.
@@ -216,6 +351,8 @@ fn start_session(
         }
     }
 
+    // The transcript pane now belongs to the recording that is starting.
+    *state.subject.lock().map_err(|_| "state is poisoned")? = None;
     *slot = Some(session);
     Ok(())
 }
@@ -252,7 +389,7 @@ fn resolve_live_model(requested: &str) -> Result<PathBuf, String> {
         );
     }
 
-    let dir = std::path::Path::new("models");
+    let dir = Path::new("models");
     for name in LIVE_MODELS {
         let candidate = dir.join(name);
         if candidate.exists() {
@@ -305,6 +442,7 @@ fn poll(state: State<'_, AppState>) -> Result<Poll, String> {
     let Some(session) = session.as_ref() else {
         return Ok(Poll {
             recording: false,
+            paused: false,
             elapsed_secs: 0.0,
             waveforms: Vec::new(),
             lines: Vec::new(),
@@ -326,22 +464,35 @@ fn poll(state: State<'_, AppState>) -> Result<Poll, String> {
     {
         // Non-blocking, because this runs on the UI's timer and must not stall it.
         while let Ok(segment) = receiver.try_recv() {
-            lines.push(TranscriptLine {
-                track: segment.track,
-                start_secs: segment.start_secs,
-                end_secs: segment.end_secs,
-                text: segment.text,
-                provisional: true,
-            });
+            lines.push(TranscriptLine::from_live(segment));
         }
     }
 
     Ok(Poll {
         recording: true,
+        paused: session.is_paused(),
         elapsed_secs: session.elapsed_secs(),
         waveforms,
         lines,
     })
+}
+
+fn set_paused(state: &AppState, paused: bool) -> Result<(), String> {
+    let session = state.session.lock().map_err(|_| "state is poisoned")?;
+    let session = session.as_ref().ok_or("no recording is running")?;
+    session.set_paused(paused);
+    Ok(())
+}
+
+/// Keep recording, but silence, until resumed. See [`Session::set_paused`].
+#[tauri::command]
+fn pause_session(state: State<'_, AppState>) -> Result<(), String> {
+    set_paused(&state, true)
+}
+
+#[tauri::command]
+fn resume_session(state: State<'_, AppState>) -> Result<(), String> {
+    set_paused(&state, false)
 }
 
 /// Marked `async` so Tauri runs it off the window's event loop. Converting every track is
@@ -382,18 +533,13 @@ fn stop_session(
     let mut lines = Vec::new();
     if let Some(receiver) = state.live.lock().map_err(|_| "state is poisoned")?.take() {
         while let Ok(segment) = receiver.try_recv() {
-            lines.push(TranscriptLine {
-                track: segment.track,
-                start_secs: segment.start_secs,
-                end_secs: segment.end_secs,
-                text: segment.text,
-                provisional: true,
-            });
+            lines.push(TranscriptLine::from_live(segment));
         }
     }
 
     let result = StopResult {
         lines,
+        stem: summary.stem.clone(),
         output_dir: summary.output_dir.display().to_string(),
         tracks: summary
             .tracks
@@ -409,8 +555,20 @@ fn stop_session(
             .collect(),
     };
 
-    // Kept so the batch pass can transcribe without re-reading the files from disk.
-    *state.last_summary.lock().map_err(|_| "state is poisoned")? = Some(summary);
+    // What the batch pass will work on. The samples the session handed back are dropped
+    // here: the WAVs are what the pass reads.
+    *state.subject.lock().map_err(|_| "state is poisoned")? = Some(BatchSubject {
+        stem: summary.stem,
+        output_dir: summary.output_dir,
+        tracks: summary
+            .tracks
+            .into_iter()
+            .map(|track| SubjectTrack {
+                name: track.name,
+                wav_path: track.wav_path,
+            })
+            .collect(),
+    });
 
     // Started after everything above has been written, not before: the load reads
     // gigabytes from disk, and the WAV conversion had the disk first.
@@ -451,7 +609,7 @@ fn warm_batch_model(app: tauri::AppHandle, model: String) {
             if batch
                 .loaded
                 .as_ref()
-                .is_some_and(|loaded| loaded.model_path() == std::path::Path::new(&model))
+                .is_some_and(|loaded| loaded.model_path() == Path::new(&model))
             {
                 return;
             }
@@ -486,46 +644,111 @@ fn load_batch_model(model: &str) -> Result<hacky_core::transcribe::Transcriber, 
     Transcriber::load(options).map_err(|e| e.to_string())
 }
 
-/// Re-transcribe the last recording in full. This result replaces the live text.
+/// Re-transcribe the current session in full. This result replaces the live text.
 ///
 /// `async` for the same reason as [`stop_session`], and more urgently: this loads a model
 /// and runs it over every track, which is minutes of work, not seconds.
 ///
 /// Progress goes back over `on_progress` as it happens, since the call itself only
-/// returns at the end.
+/// returns at the end. `None` means the pass was cancelled: the window keeps what it
+/// was showing.
 #[tauri::command(async)]
 fn transcribe_last(
     state: State<'_, AppState>,
     model: String,
     formats: Vec<String>,
     on_progress: Channel<BatchProgressEvent>,
-) -> Result<Vec<TranscriptLine>, String> {
-    let summary = state.last_summary.lock().map_err(|_| "state is poisoned")?;
-    let summary = summary.as_ref().ok_or("nothing has been recorded yet")?;
-    run_batch_pass(&state, summary, &model, &formats, &on_progress)
+) -> Result<Option<Vec<TranscriptLine>>, String> {
+    // Cloned out rather than held: the pass takes a minute, and nothing else should
+    // have to wait behind it to look at what the window is showing.
+    let subject = state
+        .subject
+        .lock()
+        .map_err(|_| "state is poisoned")?
+        .clone()
+        .ok_or("nothing has been recorded or opened yet")?;
+    run_batch_pass(&state, &subject, &model, &formats, &on_progress)
+}
+
+/// Ask a running batch pass to stop. Returns at once; the pass itself returns within a
+/// token or an encoder pass and reports as cancelled.
+#[tauri::command]
+fn cancel_transcribe(state: State<'_, AppState>) {
+    state.cancel_batch.store(true, Ordering::Relaxed);
+    tracing::info!("batch pass cancel requested");
+}
+
+/// Read a track's WAV back as mono at the target rate, which is how it was written.
+#[cfg(feature = "transcribe")]
+fn load_track(track: &SubjectTrack) -> Result<Vec<f32>, String> {
+    let (samples, rate) = hacky_core::writer::read_wav_mono(&track.wav_path)
+        .map_err(|e| format!("could not read {}: {e}", track.wav_path.display()))?;
+    hacky_core::resample::resample_mono(&samples, rate, hacky_core::TARGET_SAMPLE_RATE)
+        .map_err(|e| e.to_string())
+}
+
+/// Write the transcript files for a session: the formats asked for, and always JSON.
+///
+/// JSON is what the session list opens and what a rename rewrites from. It is written
+/// last so a JSON failure does not leave the others behind it unwritten.
+fn write_transcript_files(
+    subject: &BatchSubject,
+    joined: &[LabeledSegment],
+    formats: &[TranscriptFormat],
+) -> Result<(), String> {
+    let stem_path = subject.output_dir.join(&subject.stem);
+    let mut wanted: Vec<TranscriptFormat> = Vec::new();
+    for format in formats {
+        if *format != TranscriptFormat::Json && !wanted.contains(format) {
+            wanted.push(*format);
+        }
+    }
+    wanted.push(TranscriptFormat::Json);
+
+    for format in wanted {
+        let path = stem_path.with_extension(format.extension());
+        let body = format
+            .render(joined, &subject.stem)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(&path, body)
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The formats the window asked for, by name, checked before any work is done.
+#[cfg(feature = "transcribe")]
+fn parse_formats(names: &[String]) -> Result<Vec<TranscriptFormat>, String> {
+    names
+        .iter()
+        .map(|name| {
+            TranscriptFormat::parse(name)
+                .ok_or_else(|| format!("unknown transcript format {name:?}"))
+        })
+        .collect()
 }
 
 #[cfg(feature = "transcribe")]
 fn run_batch_pass(
     state: &AppState,
-    summary: &SessionSummary,
+    subject: &BatchSubject,
     model: &str,
     formats: &[String],
     on_progress: &Channel<BatchProgressEvent>,
-) -> Result<Vec<TranscriptLine>, String> {
+) -> Result<Option<Vec<TranscriptLine>>, String> {
     use hacky_core::merge;
     use hacky_core::transcribe::{BatchProgress, TrackAudio};
 
     // Check the format names before loading a model and spending minutes on inference.
     // Rejecting one from inside the write loop below threw away all of that work and left
     // a half-written set of files behind.
-    for format in formats {
-        if !matches!(format.as_str(), "markdown" | "md" | "srt" | "json") {
-            return Err(format!("unknown transcript format {format:?}"));
-        }
-    }
+    let formats = parse_formats(formats)?;
 
-    let track_count = summary.tracks.len();
+    // A cancel from a previous pass must not cancel this one.
+    state.cancel_batch.store(false, Ordering::Relaxed);
+    let cancelled = || state.cancel_batch.load(Ordering::Relaxed);
+
+    let track_count = subject.tracks.len();
     let report = |stage: &'static str, track: &str, tracks_done: usize, fraction: f64| {
         // A window that has gone away has nothing to be told; the pass still finishes
         // and writes its files.
@@ -541,25 +764,37 @@ fn run_batch_pass(
     // Reported before taking the lock, because the lock is what a warm-up in progress
     // is holding, and waiting on it is the load as far as the window is concerned.
     report("loading", "", 0, 0.0);
+
+    // The audio first, and before the model lock: a missing file fails now rather than
+    // after a load, and the read overlaps a warm-up that is still running.
+    let mut samples = Vec::with_capacity(track_count);
+    for track in &subject.tracks {
+        samples.push(load_track(track)?);
+    }
+
     let mut batch = state.batch.lock().map_err(|_| "state is poisoned")?;
+    if cancelled() {
+        return Ok(None);
+    }
     if batch
         .loaded
         .as_ref()
-        .is_none_or(|loaded| loaded.model_path() != std::path::Path::new(model))
+        .is_none_or(|loaded| loaded.model_path() != Path::new(model))
     {
         batch.loaded = None;
         batch.loaded = Some(load_batch_model(model)?);
     }
-    let Some(transcriber) = batch.loaded.as_mut() else {
+    let Some(transcriber) = batch.loaded.as_ref() else {
         return Err("the batch model is not loaded".into());
     };
 
-    let audio: Vec<TrackAudio<'_>> = summary
+    let audio: Vec<TrackAudio<'_>> = subject
         .tracks
         .iter()
-        .map(|track| TrackAudio {
+        .zip(&samples)
+        .map(|(track, samples)| TrackAudio {
             name: &track.name,
-            samples: &track.samples,
+            samples,
         })
         .collect();
     let sink = |progress: BatchProgress| {
@@ -570,59 +805,267 @@ fn run_batch_pass(
             progress.fraction(),
         );
     };
-    let transcripts = transcriber
-        .transcribe_tracks(&audio, &sink)
-        .map_err(|e| e.to_string())?;
+    let transcripts = match transcriber.transcribe_tracks(&audio, &sink, Some(&state.cancel_batch))
+    {
+        Ok(transcripts) => transcripts,
+        Err(hacky_core::Error::Cancelled) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
     report("writing", "", track_count, 1.0);
 
     let merged = merge::merge(&transcripts);
     let joined = merge::coalesce(&merged, merge::pause_break_gap());
-    let stem_path = summary.output_dir.join(&summary.stem);
+    write_transcript_files(subject, &joined, &formats)?;
 
-    for format in formats {
-        let (path, body) = match format.as_str() {
-            // Both spellings, matching what the CLI has always accepted.
-            "markdown" | "md" => (
-                stem_path.with_extension("md"),
-                merge::to_markdown(&joined, &summary.stem),
-            ),
-            "srt" => (stem_path.with_extension("srt"), merge::to_srt(&joined)),
-            "json" => (
-                stem_path.with_extension("json"),
-                merge::to_json(&joined).map_err(|e| e.to_string())?,
-            ),
-            other => return Err(format!("unknown transcript format {other:?}")),
-        };
-        std::fs::write(&path, body).map_err(|e| e.to_string())?;
-    }
-
-    Ok(joined
-        .into_iter()
-        .map(|segment| TranscriptLine {
-            track: segment.speaker,
-            start_secs: segment.start_secs,
-            end_secs: segment.end_secs,
-            text: segment.text,
-            provisional: false,
-        })
-        .collect())
+    Ok(Some(
+        joined
+            .into_iter()
+            .map(TranscriptLine::from_labeled)
+            .collect(),
+    ))
 }
 
 #[cfg(not(feature = "transcribe"))]
 fn run_batch_pass(
     _state: &AppState,
-    _summary: &SessionSummary,
+    _subject: &BatchSubject,
     _model: &str,
     _formats: &[String],
     _on_progress: &Channel<BatchProgressEvent>,
-) -> Result<Vec<TranscriptLine>, String> {
+) -> Result<Option<Vec<TranscriptLine>>, String> {
     Err("this build has no transcription support; rebuild with scripts/build-transcribe.ps1".into())
 }
 
-/// Discard the current transcript and the recording it came from.
+/// The transcript the window is showing, in one of the file formats. Nothing is written;
+/// this is for the viewer.
+#[tauri::command]
+fn render_transcript(
+    lines: Vec<TranscriptLine>,
+    format: String,
+    title: String,
+) -> Result<String, String> {
+    let format = TranscriptFormat::parse(&format)
+        .ok_or_else(|| format!("unknown transcript format {format:?}"))?;
+    let segments: Vec<LabeledSegment> = lines
+        .into_iter()
+        .map(TranscriptLine::into_labeled)
+        .collect();
+    format.render(&segments, &title).map_err(|e| e.to_string())
+}
+
+/// Every session in the output folder, newest first.
+///
+/// A session is a manifest. It is written before any audio exists and never removed, so
+/// it is the one file every session has, whatever else happened to it.
+#[tauri::command]
+fn list_sessions(output_dir: String) -> Result<Vec<SessionInfo>, String> {
+    let dir = PathBuf::from(output_dir);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        // A folder that does not exist yet has no sessions; that is not an error.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("could not read {}: {error}", dir.display())),
+    };
+
+    let mut sessions = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        // Suffix, not extension: the transcript is `<stem>.json` too.
+        if !name.ends_with(stream::MANIFEST_SUFFIX) {
+            continue;
+        }
+        let manifest = match SessionManifest::read(&path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "skipping unreadable manifest");
+                continue;
+            }
+        };
+
+        let subject = BatchSubject::from_manifest(&manifest, &dir);
+        sessions.push(SessionInfo {
+            has_transcript: subject.transcript_path().exists(),
+            has_markdown: subject.transcript_path().with_extension("md").exists(),
+            needs_recovery: manifest
+                .tracks
+                .iter()
+                .any(|track| dir.join(&track.raw_file).exists()),
+            wavs_present: !subject.tracks.is_empty()
+                && subject.tracks.iter().all(|track| track.wav_path.exists()),
+            tracks: manifest
+                .tracks
+                .iter()
+                .map(|track| SessionTrackInfo {
+                    name: track.name.clone(),
+                    device_name: track.device_name.clone(),
+                })
+                .collect(),
+            stem: manifest.stem,
+            started_at: manifest.started_at,
+        });
+    }
+
+    // Newest first by the manifest's own clock; the stem breaks ties and orders any
+    // manifest with an unreadable time.
+    sessions.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| b.stem.cmp(&a.stem))
+    });
+    Ok(sessions)
+}
+
+/// Make a past session the subject of the transcript pane. Returns its transcript if it
+/// has one; an empty list otherwise, in which case Re-transcribe produces it.
+#[tauri::command]
+fn open_session(
+    state: State<'_, AppState>,
+    output_dir: String,
+    stem: String,
+) -> Result<Vec<TranscriptLine>, String> {
+    if state
+        .session
+        .lock()
+        .map_err(|_| "state is poisoned")?
+        .is_some()
+    {
+        return Err("stop the recording before opening another session".into());
+    }
+
+    let dir = PathBuf::from(output_dir);
+    let manifest = SessionManifest::read(&SessionManifest::path_for(&dir, &stem))
+        .map_err(|e| e.to_string())?;
+    let subject = BatchSubject::from_manifest(&manifest, &dir);
+
+    let lines = match std::fs::read_to_string(subject.transcript_path()) {
+        Ok(json) => serde_json::from_str::<Vec<LabeledSegment>>(&json)
+            .map_err(|e| format!("could not parse the transcript for {stem}: {e}"))?
+            .into_iter()
+            .map(TranscriptLine::from_labeled)
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("could not read the transcript for {stem}: {error}")),
+    };
+
+    tracing::info!(stem, lines = lines.len(), "session opened");
+    *state.subject.lock().map_err(|_| "state is poisoned")? = Some(subject);
+    *state.live.lock().map_err(|_| "state is poisoned")? = None;
+    Ok(lines)
+}
+
+/// Rebuild the WAVs of a session that did not stop cleanly, from the raw stream files
+/// it left behind. Returns the WAVs written.
+#[tauri::command(async)]
+fn recover_session(output_dir: String, stem: String) -> Result<Vec<String>, String> {
+    let dir = Path::new(&output_dir);
+    let manifest_path = SessionManifest::path_for(dir, &stem);
+    let written = stream::recover(&manifest_path).map_err(|e| e.to_string())?;
+
+    // The raw streams have been turned into WAVs, which is what a clean stop does
+    // before removing them. Left behind, they would keep the session flagged as
+    // needing recovery, and every click would redo the conversion.
+    let manifest = SessionManifest::read(&manifest_path).map_err(|e| e.to_string())?;
+    for track in &manifest.tracks {
+        let raw_path = dir.join(&track.raw_file);
+        match std::fs::remove_file(&raw_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %raw_path.display(), %error, "could not remove a recovered raw stream")
+            }
+        }
+    }
+
+    tracing::info!(stem, tracks = written.len(), "session recovered");
+    Ok(written
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect())
+}
+
+/// Give a speaker of the current session a new name, in every transcript file the
+/// session has and in its manifest. The audio files keep their names: the raw stream
+/// name in the manifest is what recovery keys on, and a player may have a WAV open.
+#[tauri::command]
+fn rename_speaker(state: State<'_, AppState>, from: String, to: String) -> Result<(), String> {
+    let to = to.trim().to_string();
+    if to.is_empty() {
+        return Err("a speaker needs a name".into());
+    }
+    if from == to {
+        return Ok(());
+    }
+
+    let mut subject_slot = state.subject.lock().map_err(|_| "state is poisoned")?;
+    let subject = subject_slot
+        .as_mut()
+        .ok_or("nothing has been recorded or opened yet")?;
+    if subject.tracks.iter().any(|track| track.name == to) {
+        return Err(format!("there is already a track called {to}"));
+    }
+
+    // The transcript files, regenerated from the JSON so every format agrees. A session
+    // with no JSON yet has nothing on disk to rename; the window relabels its own lines.
+    // Unless it has a Markdown transcript alone — the command line's default — which
+    // cannot be relabeled reliably from its text and would be left saying the old name.
+    let transcript_path = subject.transcript_path();
+    if !transcript_path.exists() && transcript_path.with_extension("md").exists() {
+        return Err(
+            "this session's transcript is Markdown only; re-transcribe it first so the \
+             files can be renamed"
+                .into(),
+        );
+    }
+    if transcript_path.exists() {
+        let json = std::fs::read_to_string(&transcript_path)
+            .map_err(|e| format!("could not read {}: {e}", transcript_path.display()))?;
+        let mut segments: Vec<LabeledSegment> = serde_json::from_str(&json)
+            .map_err(|e| format!("could not parse {}: {e}", transcript_path.display()))?;
+        for segment in &mut segments {
+            if segment.speaker == from {
+                segment.speaker = to.clone();
+            }
+        }
+        let stem_path = subject.output_dir.join(&subject.stem);
+        let mut formats = vec![TranscriptFormat::Json];
+        for format in [TranscriptFormat::Markdown, TranscriptFormat::Srt] {
+            if stem_path.with_extension(format.extension()).exists() {
+                formats.push(format);
+            }
+        }
+        write_transcript_files(subject, &segments, &formats)?;
+    }
+
+    // The manifest, so the session list shows the new name.
+    let manifest_path = SessionManifest::path_for(&subject.output_dir, &subject.stem);
+    if manifest_path.exists() {
+        let mut manifest = SessionManifest::read(&manifest_path).map_err(|e| e.to_string())?;
+        for track in &mut manifest.tracks {
+            if track.name == from {
+                track.name = to.clone();
+            }
+        }
+        manifest
+            .write(&subject.output_dir)
+            .map_err(|e| e.to_string())?;
+    }
+
+    for track in &mut subject.tracks {
+        if track.name == from {
+            track.name = to.clone();
+        }
+    }
+    tracing::info!(stem = %subject.stem, from, to, "speaker renamed");
+    Ok(())
+}
+
+/// Discard the current transcript and the session it came from.
 ///
 /// Refused while a recording is running: the session would keep appending to a transcript
-/// the user believes they cleared, and the summary this drops is the one `stop_session`
+/// the user believes they cleared, and the subject this drops is the one `stop_session`
 /// is about to write.
 #[tauri::command]
 fn reset_transcript(state: State<'_, AppState>) -> Result<(), String> {
@@ -635,11 +1078,11 @@ fn reset_transcript(state: State<'_, AppState>) -> Result<(), String> {
         return Err("stop the recording before resetting the transcript".into());
     }
 
-    *state.last_summary.lock().map_err(|_| "state is poisoned")? = None;
+    *state.subject.lock().map_err(|_| "state is poisoned")? = None;
     *state.live.lock().map_err(|_| "state is poisoned")? = None;
 
-    // The WAV files stay on disk. This clears what the window is holding, not the
-    // recording itself, which is still there to be transcribed again.
+    // The files stay on disk. This clears what the window is holding, not the
+    // recording itself, which is still there in the session list.
     tracing::info!("transcript reset");
     Ok(())
 }
@@ -660,10 +1103,20 @@ pub fn run() {
             list_devices,
             start_session,
             stop_session,
+            pause_session,
+            resume_session,
             poll,
             transcribe_last,
+            cancel_transcribe,
             transcription_available,
             reset_transcript,
+            render_transcript,
+            list_sessions,
+            open_session,
+            recover_session,
+            rename_speaker,
+            config::load_config,
+            config::save_config,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start the application");

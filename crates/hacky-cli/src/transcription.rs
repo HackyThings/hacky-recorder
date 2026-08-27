@@ -150,8 +150,7 @@ mod enabled {
             summary.tracks.len(),
             models.batch.display()
         );
-        let mut transcriber =
-            Transcriber::load(options).context("failed to load the batch model")?;
+        let transcriber = Transcriber::load(options).context("failed to load the batch model")?;
 
         let audio: Vec<TrackAudio<'_>> = summary
             .tracks
@@ -162,34 +161,37 @@ mod enabled {
             })
             .collect();
         let transcripts = transcriber
-            .transcribe_tracks(&audio, &print_progress)
+            .transcribe_tracks(&audio, &print_progress, None)
             .context("failed to transcribe")?;
         println!();
 
         let merged = merge::merge(&transcripts);
         let joined = merge::coalesce(&merged, merge::pause_break_gap());
-
-        let mut written = Vec::new();
         let stem_path = summary.output_dir.join(&summary.stem);
+        write_formats(&stem_path, &summary.stem, &joined, formats)
+    }
 
-        for format in formats {
-            let (path, body) = match format.as_str() {
-                "markdown" | "md" => (
-                    stem_path.with_extension("md"),
-                    merge::to_markdown(&joined, &summary.stem),
-                ),
-                "srt" => (stem_path.with_extension("srt"), merge::to_srt(&joined)),
-                "json" => (
-                    stem_path.with_extension("json"),
-                    merge::to_json(&joined).context("failed to encode the transcript as JSON")?,
-                ),
-                other => bail!("unknown transcript format {other:?}; use markdown, srt, or json"),
+    /// Write the transcript in each requested format beside `stem_path`, returning the
+    /// files written.
+    fn write_formats(
+        stem_path: &Path,
+        title: &str,
+        joined: &[merge::LabeledSegment],
+        formats: &[String],
+    ) -> Result<Vec<PathBuf>> {
+        let mut written = Vec::new();
+        for name in formats {
+            let Some(format) = merge::TranscriptFormat::parse(name) else {
+                bail!("unknown transcript format {name:?}; use markdown, srt, or json");
             };
+            let path = stem_path.with_extension(format.extension());
+            let body = format
+                .render(joined, title)
+                .context("failed to encode the transcript as JSON")?;
             std::fs::write(&path, body)
                 .with_context(|| format!("failed to write {}", path.display()))?;
             written.push(path);
         }
-
         Ok(written)
     }
 
@@ -216,7 +218,7 @@ mod enabled {
             parallel_tracks: models.parallel_tracks.unwrap_or(defaults.parallel_tracks),
             ..defaults
         };
-        let mut transcriber =
+        let transcriber =
             Transcriber::load(options).context("failed to load the transcription model")?;
 
         let audio: Vec<TrackAudio<'_>> = tracks
@@ -227,7 +229,7 @@ mod enabled {
             })
             .collect();
         let transcripts = transcriber
-            .transcribe_tracks(&audio, &print_progress)
+            .transcribe_tracks(&audio, &print_progress, None)
             .context("failed to transcribe")?;
         println!();
 
@@ -237,27 +239,7 @@ mod enabled {
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "transcript".to_string());
-
-        let mut written = Vec::new();
-        for format in formats {
-            let (path, body) = match format.as_str() {
-                "markdown" | "md" => (
-                    output_stem.with_extension("md"),
-                    merge::to_markdown(&joined, &title),
-                ),
-                "srt" => (output_stem.with_extension("srt"), merge::to_srt(&joined)),
-                "json" => (
-                    output_stem.with_extension("json"),
-                    merge::to_json(&joined).context("failed to encode the transcript as JSON")?,
-                ),
-                other => bail!("unknown transcript format {other:?}; use markdown, srt, or json"),
-            };
-            std::fs::write(&path, body)
-                .with_context(|| format!("failed to write {}", path.display()))?;
-            written.push(path);
-        }
-
-        Ok(written)
+        write_formats(output_stem, &title, &joined, formats)
     }
 }
 

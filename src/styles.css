@@ -314,3 +314,310 @@ select:focus {
   font-size: 1.15em;
 }
 
+
+/* Small controls that sit inside another row */
+
+button.small {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+button.link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+}
+
+button.link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+/* Pane header extras */
+
+.pane-subtitle {
+  margin-left: 8px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--muted);
+}
+
+.search {
+  width: 150px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.search:focus {
+  outline: 1px solid var(--accent);
+}
+
+.search:disabled {
+  opacity: 0.45;
+}
+
+.search-count {
+  min-width: 60px;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: #5b9dff55;
+  color: inherit;
+}
+
+/* Words the model was unsure of. Dotted rather than solid so it reads as a doubt,
+   not a spelling error. */
+
+.unsure {
+  text-decoration: underline dotted var(--muted);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  cursor: help;
+}
+
+.speaker-input {
+  width: 140px;
+  padding: 1px 6px;
+  font-weight: 600;
+}
+
+/* Sessions */
+
+.sessions-section {
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sessions-section summary {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.sessions-section summary::-webkit-details-marker {
+  display: none;
+}
+
+.sessions-section summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.sessions-section[open] summary::before {
+  content: "▾";
+}
+
+.pane-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.sessions-count {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.sessions {
+  max-height: 220px;
+  overflow-y: auto;
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 4px 10px;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  cursor: pointer;
+}
+
+.session:hover {
+  border-color: var(--accent);
+}
+
+.session.open {
+  border-color: var(--accent);
+  background: var(--panel-2);
+}
+
+.session.disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.session-when {
+  font-variant-numeric: tabular-nums;
+}
+
+.session-tracks {
+  grid-column: 1;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-badges {
+  grid-row: 1 / span 2;
+  grid-column: 2;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.badge {
+  padding: 1px 7px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.badge.good {
+  border-color: #2f7a4a;
+  color: #7fd39a;
+}
+
+.badge.warn {
+  border-color: #8a5a1f;
+  color: #f0b562;
+}
+
+/* Format viewer */
+
+.format-dialog {
+  width: min(900px, 90vw);
+  height: min(80vh, 900px);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  display: none;
+  flex-direction: column;
+}
+
+.format-dialog[open] {
+  display: flex;
+}
+
+.format-dialog::backdrop {
+  background: #00000088;
+}
+
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.format-tabs {
+  display: flex;
+  gap: 6px;
+}
+
+.format-tab.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.format-body {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 14px;
+  overflow: auto;
+  font: 13px/1.5 Consolas, "Cascadia Mono", monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tok-key {
+  color: #8ab4f8;
+}
+
+.tok-string {
+  color: #a5d6a7;
+}
+
+.tok-number {
+  color: #f0b562;
+}
+
+.tok-literal {
+  color: #ce93d8;
+}
+
+.tok-punct {
+  color: var(--muted);
+}
+
+.tok-index {
+  color: var(--muted);
+}
+
+.tok-time {
+  color: #f0b562;
+}
+
+.tok-speaker {
+  color: #8ab4f8;
+  font-weight: 600;
+}
+
+/* Header buttons stay on one line; the search box has a row of its own below them. */
+
+.pane-actions button {
+  white-space: nowrap;
+}
+
+.pane-head {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.tools .search {
+  flex: 1;
+  max-width: 320px;
+}

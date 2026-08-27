@@ -109,6 +109,61 @@ held equal. A fresh state gave the same words in every order and at every worker
 So the sequential pass had an order dependence all along, and the parallel one removed
 it rather than adding one.
 
+### Cancelling a pass
+
+whisper.cpp takes an abort callback and polls it after every encoder pass and every
+decoded token, so a cancel lands within a token or, at worst, one encoder pass. The
+flag is ours: an aborted call comes back with the same negative codes whisper uses for a
+genuine encode or decode failure, so the return code cannot say which it was, and the
+pass reports `Cancelled` only when the flag is set. whisper-rs 0.16's "safe" wrapper for
+this callback registers a trampoline over the wrong pointer type and reads the wrong
+memory the first time it fires, so the raw callback pair is used with a plain pointer to
+the flag, which the pass keeps alive for the whole call.
+
+## Confidence
+
+Every token Whisper emits comes with the probability it gave it under the final softmax,
+at the temperature that succeeded. That is the raw material. The timestamp and other
+special tokens sit in the same list, near probability one, and are skipped. Tokens are
+grouped into words by whisper.cpp's own rule — a word starts at a token whose text begins
+with a space, and punctuation attaches to the word before it. A word's score is the lowest
+of its tokens, because a word is wrong if any piece of it is; a segment's score is the
+geometric mean of its words. The window's `no_speech` probability rides along too, since
+it is the better signal that the model was decoding nothing at all.
+
+These are confidences, not accuracies. They say how sure the model was, which correlates
+with being right but is not the same thing, and nothing in this project has yet been
+scored against a reference transcript. FUTURE.md describes the harness that would.
+
+## Pausing
+
+A paused session keeps recording — silence. The capture loop already zeroes buffers the
+driver flags as silent before they reach the timeline; while paused it does the same to
+every packet, at the same spot. Nothing else changes: the endpoint keeps being read, so
+nothing queues up in the driver or drifts, the timeline sees an unbroken stream, every
+track pauses on the same instant, the live tap sees quiet windows and skips them, and the
+elapsed clock keeps counting because the file does.
+
+The alternative — cutting the pause out, so audio after resume follows directly after
+audio before it — was rejected. It needs an offset threaded through every track's
+placement, careful handling of packets that straddle the boundary, and produces a file
+that no longer matches the wall clock it was recorded against, which is the one invariant
+the timeline exists to keep.
+
+## Session files
+
+Every session leaves a manifest, `<stem>.session.json`, written before any audio exists
+and never removed. It is the index: it carries the track names, the devices that were
+opened, their native rates, and the raw file names. Beside it are `<stem>_<track>.wav`
+per track once the session has stopped cleanly, `<stem>.md`, and `<stem>.json`, which
+the desktop app always writes because the session list opens it. A leftover `.f32` raw
+stream means the session did not stop cleanly and `recover` is needed — or `--keep-raw`
+was passed, which looks the same from the outside.
+
+Renaming a speaker rewrites the transcript files from the JSON and updates the name in
+the manifest. The audio files keep their names: the raw file name in the manifest is what
+recovery keys on, and a player may have the WAV open.
+
 ## Two more things the live pass has to get right
 
 **Windows are cut at quiet points, not on a timer.** Slicing every N seconds regardless of

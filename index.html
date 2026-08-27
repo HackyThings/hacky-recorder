@@ -10,6 +10,7 @@
     <header class="bar">
       <div class="bar-left">
         <button id="record" class="primary">Record</button>
+        <button id="pause" hidden title="Keep recording silence until resumed">Pause</button>
         <span id="elapsed" class="elapsed">00:00</span>
         <span id="status" class="status"></span>
       </div>
@@ -36,26 +37,63 @@
           Wear headphones. Through speakers, anything playing is picked up by your
           microphone as well and ends up on more than one track.
         </p>
+        <details id="sessions-section" class="sessions-section" open>
+          <summary>
+            <span class="pane-title">Sessions</span>
+            <span id="sessions-count" class="sessions-count"></span>
+          </summary>
+          <div id="sessions" class="sessions">
+            <p class="empty">No sessions in this folder yet.</p>
+          </div>
+        </details>
       </section>
 
       <section class="pane transcript-pane">
         <div class="pane-head">
-          <h2>Transcript</h2>
+          <h2>Transcript <span id="transcript-title" class="pane-subtitle"></span></h2>
           <div class="pane-actions">
             <button id="copy" disabled title="Copy the transcript to the clipboard">Copy</button>
+            <button id="view-as" disabled title="Show the transcript as Markdown, SRT or JSON">View as…</button>
             <button id="reset" disabled>Reset</button>
             <button id="retranscribe" disabled>Re-transcribe in full</button>
           </div>
         </div>
+        <div class="tools">
+          <input
+            type="search"
+            id="search"
+            class="search"
+            placeholder="Search the transcript"
+            spellcheck="false"
+            disabled
+          />
+          <span id="search-count" class="search-count"></span>
+        </div>
         <div id="progress" class="progress" hidden>
           <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
           <span id="progress-label" class="progress-label"></span>
+          <button id="cancel" class="small" title="Stop the batch pass and keep the current text">Cancel</button>
         </div>
         <div id="transcript" class="transcript">
           <p class="empty">Nothing yet.</p>
         </div>
       </section>
     </main>
+
+    <dialog id="format-dialog" class="format-dialog">
+      <div class="dialog-head">
+        <div class="format-tabs" role="tablist">
+          <button class="format-tab active" data-format="markdown">Markdown</button>
+          <button class="format-tab" data-format="srt">SRT</button>
+          <button class="format-tab" data-format="json">JSON</button>
+        </div>
+        <div class="pane-actions">
+          <button id="format-copy" title="Copy this format to the clipboard">Copy</button>
+          <button id="format-close">Close</button>
+        </div>
+      </div>
+      <pre id="format-body" class="format-body"></pre>
+    </dialog>
 
     <template id="track-template">
       <div class="track">

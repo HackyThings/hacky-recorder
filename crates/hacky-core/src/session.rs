@@ -5,6 +5,8 @@
 //! is what lets one endpoint stall or go silent without disturbing the others.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -58,6 +60,8 @@ pub struct Session {
     handles: Vec<CaptureHandle>,
     waveforms: Vec<(String, WaveformReader)>,
     live_sources: Vec<LiveSource>,
+    /// Shared with every capture thread. See [`Session::set_paused`].
+    paused: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -99,6 +103,7 @@ impl Session {
         );
 
         let origin = capture::now_100ns();
+        let paused = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::with_capacity(config.tracks.len());
         let mut waveforms = Vec::with_capacity(config.tracks.len());
         let mut manifest_tracks = Vec::with_capacity(config.tracks.len());
@@ -110,7 +115,7 @@ impl Session {
             track.raw_path = config.output_dir.join(&raw_file);
             track.live = config.live_transcription;
 
-            match capture::spawn(track, origin) {
+            match capture::spawn(track, origin, Arc::clone(&paused)) {
                 Ok((handle, ready)) => {
                     if let Some(source) = ready.live.clone() {
                         live_sources.push(source);
@@ -158,7 +163,32 @@ impl Session {
             handles,
             waveforms,
             live_sources,
+            paused,
         })
+    }
+
+    /// Pause or resume every track at once.
+    ///
+    /// A paused session keeps recording — silence. The endpoints stay open and keep
+    /// being read, so nothing queues up in the driver and nothing drifts; what is read is
+    /// replaced with zeros before it reaches the timeline. The file therefore stays on
+    /// the wall clock, the tracks stay aligned by construction, and the elapsed time
+    /// keeps counting because the recording does. Cutting the pause out instead would
+    /// mean an offset threaded through every track's placement, and a file that no
+    /// longer matches the clock it was recorded against.
+    pub fn set_paused(&self, paused: bool) {
+        if self.paused.swap(paused, Ordering::Relaxed) != paused {
+            tracing::info!(
+                stem = %self.stem,
+                elapsed_secs = self.elapsed_secs(),
+                "session {}",
+                if paused { "paused" } else { "resumed" }
+            );
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     /// Live transcription taps, one per track, empty unless the session enabled them.

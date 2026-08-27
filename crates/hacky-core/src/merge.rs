@@ -11,30 +11,154 @@
 //! operating system ever sees it. Splitting those apart needs diarization, which is
 //! out of scope here.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// A span of transcribed speech, relative to the start of the session.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Segment {
     pub start_secs: f64,
     pub end_secs: f64,
     pub text: String,
+    /// How sure the model was of this text, from 0 to 1. See [`confidence_of`].
+    #[serde(default = "one")]
+    pub confidence: f64,
+    /// The model's probability that the window held no speech at all. A high value on a
+    /// segment with text is the signature of a hallucination.
+    #[serde(default)]
+    pub no_speech: f64,
+    /// The words of `text` with their own timing and confidence, when the pass that
+    /// produced the segment had them. Empty for the live preview and for older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
+}
+
+/// One word of a segment, with the model's confidence in it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Word {
+    pub text: String,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    /// The lowest probability among the tokens the word was assembled from: a word is
+    /// only as sure as its least sure piece.
+    pub confidence: f64,
 }
 
 /// Everything one endpoint produced.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackTranscript {
     /// The name the user gave this track, used verbatim as the speaker label.
     pub speaker: String,
     pub segments: Vec<Segment>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LabeledSegment {
     pub speaker: String,
     pub start_secs: f64,
     pub end_secs: f64,
     pub text: String,
+    #[serde(default = "one")]
+    pub confidence: f64,
+    #[serde(default)]
+    pub no_speech: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
+}
+
+/// The confidence a segment written before scores existed is read back with: nothing
+/// was known against it, so it is not marked as doubtful.
+fn one() -> f64 {
+    1.0
+}
+
+/// Probabilities below this are treated as this before taking a logarithm, so a token
+/// the model gave no probability at all does not turn a whole segment into `-inf`.
+const CONFIDENCE_FLOOR: f64 = 1e-9;
+
+/// A segment's confidence from its words: the geometric mean of theirs.
+///
+/// A geometric rather than arithmetic mean, so one word the model was nearly certain
+/// is wrong pulls the whole segment down instead of being averaged away by a run of
+/// easy ones. No words at all means nothing is known against the segment, and it
+/// scores 1.
+/// A block's score and how many words it speaks for, for combining blocks.
+///
+/// With words, the score is theirs; without, the scalar stands in and counts as one.
+fn score_and_weight(confidence: f64, words: &[Word]) -> (f64, f64) {
+    if words.is_empty() {
+        (confidence, 1.0)
+    } else {
+        (confidence_of(words), words.len() as f64)
+    }
+}
+
+pub fn confidence_of(words: &[Word]) -> f64 {
+    geometric_mean(words.iter().map(|word| (word.confidence, 1.0)))
+}
+
+/// Geometric mean of `(value, weight)` pairs, 1 for an empty sequence.
+fn geometric_mean(values: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let (sum, weight) = values.fold((0.0, 0.0), |(sum, weight), (value, w)| {
+        (
+            sum + w * value.clamp(CONFIDENCE_FLOOR, 1.0).ln(),
+            weight + w,
+        )
+    });
+    if weight <= 0.0 {
+        1.0
+    } else {
+        (sum / weight).exp()
+    }
+}
+
+/// One token as the model emitted it, for [`words_from_tokens`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub text: String,
+    /// A control token — timestamp, end of text — rather than a piece of a word.
+    pub special: bool,
+    /// The model's probability for this token.
+    pub p: f32,
+    pub t0_secs: Option<f64>,
+    pub t1_secs: Option<f64>,
+}
+
+/// Group a segment's tokens into words.
+///
+/// Whisper's tokens are sub-word pieces, and its own rule for where a word starts is
+/// the one used here: at a token whose text begins with a space. A token that is only
+/// punctuation belongs to the word before it, because that is where it is printed.
+/// Control tokens are skipped rather than scored — the timestamp token that closes
+/// every segment is emitted with a probability near one and would flatter every score.
+pub fn words_from_tokens(tokens: &[Token]) -> Vec<Word> {
+    let mut words: Vec<Word> = Vec::new();
+
+    for token in tokens.iter().filter(|token| !token.special) {
+        let trimmed = token.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let punctuation_only = !trimmed.chars().any(char::is_alphanumeric);
+        let starts_word = token.text.starts_with(' ') && !punctuation_only;
+
+        match words.last_mut() {
+            Some(word) if !starts_word => {
+                word.text.push_str(trimmed);
+                word.confidence = word.confidence.min(f64::from(token.p));
+                if let Some(t1) = token.t1_secs {
+                    word.end_secs = t1;
+                }
+            }
+            _ => words.push(Word {
+                text: trimmed.to_string(),
+                start_secs: token.t0_secs.unwrap_or(0.0),
+                end_secs: token.t1_secs.unwrap_or(0.0),
+                confidence: f64::from(token.p),
+            }),
+        }
+    }
+
+    words
 }
 
 /// Whether a segment is speech rather than an artefact of near-silence.
@@ -186,6 +310,9 @@ pub fn merge(tracks: &[TrackTranscript]) -> Vec<LabeledSegment> {
                         start_secs: segment.start_secs,
                         end_secs: segment.end_secs,
                         text: segment.text.trim().to_string(),
+                        confidence: segment.confidence,
+                        no_speech: segment.no_speech,
+                        words: segment.words.clone(),
                     },
                 )
             })
@@ -250,6 +377,16 @@ pub fn coalesce(segments: &[LabeledSegment], max_gap_secs: f64) -> Vec<LabeledSe
                 previous.text.push(' ');
                 previous.text.push_str(&segment.text);
                 previous.end_secs = segment.end_secs;
+                // Each side is folded in as a score and a weight, whether or not it has
+                // words: a block with words is scored from them, a block without — a
+                // live line, or a file written before scores existed — keeps its scalar,
+                // and each is weighted by how many words it stood for, so a long segment
+                // is not outvoted by a short one and a wordless one is not dropped.
+                let previous_side = score_and_weight(previous.confidence, &previous.words);
+                let segment_side = score_and_weight(segment.confidence, &segment.words);
+                previous.words.extend(segment.words.iter().cloned());
+                previous.confidence = geometric_mean([previous_side, segment_side].into_iter());
+                previous.no_speech = previous.no_speech.max(segment.no_speech);
             }
             _ => out.push(segment.clone()),
         }
@@ -288,6 +425,46 @@ pub fn to_srt(segments: &[LabeledSegment]) -> String {
 
 pub fn to_json(segments: &[LabeledSegment]) -> serde_json::Result<String> {
     serde_json::to_string_pretty(segments)
+}
+
+/// A transcript file format: the one place its names, extension and writer are known,
+/// so the command line and the window cannot drift apart on any of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptFormat {
+    Markdown,
+    Srt,
+    Json,
+}
+
+impl TranscriptFormat {
+    /// Every spelling accepted on the command line and from the window.
+    pub const NAMES: [&'static str; 4] = ["markdown", "md", "srt", "json"];
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "markdown" | "md" => Some(Self::Markdown),
+            "srt" => Some(Self::Srt),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Srt => "srt",
+            Self::Json => "json",
+        }
+    }
+
+    /// Render the segments. `title` is only used by Markdown.
+    pub fn render(self, segments: &[LabeledSegment], title: &str) -> serde_json::Result<String> {
+        Ok(match self {
+            Self::Markdown => to_markdown(segments, title),
+            Self::Srt => to_srt(segments),
+            Self::Json => to_json(segments)?,
+        })
+    }
 }
 
 /// Appends transcript lines to a file as they are produced.
@@ -393,6 +570,21 @@ mod tests {
             start_secs: start,
             end_secs: end,
             text: text.to_string(),
+            confidence: 1.0,
+            no_speech: 0.0,
+            words: Vec::new(),
+        }
+    }
+
+    fn labeled(speaker: &str, start: f64, end: f64, text: &str) -> LabeledSegment {
+        LabeledSegment {
+            speaker: speaker.to_string(),
+            start_secs: start,
+            end_secs: end,
+            text: text.to_string(),
+            confidence: 1.0,
+            no_speech: 0.0,
+            words: Vec::new(),
         }
     }
 
@@ -506,24 +698,9 @@ mod tests {
         // Track A stops and then resumes. Those are two runs, not one, and gluing them
         // together would put track B's segment in the wrong place.
         let merged = vec![
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 0.0,
-                end_secs: 4.0,
-                text: "alpha bravo".into(),
-            },
-            LabeledSegment {
-                speaker: "Track B".into(),
-                start_secs: 3.0,
-                end_secs: 5.5,
-                text: "charlie delta".into(),
-            },
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 6.0,
-                end_secs: 8.0,
-                text: "echo foxtrot".into(),
-            },
+            labeled("Track A", 0.0, 4.0, "alpha bravo"),
+            labeled("Track B", 3.0, 5.5, "charlie delta"),
+            labeled("Track A", 6.0, 8.0, "echo foxtrot"),
         ];
 
         let joined = coalesce(&merged, 1.5);
@@ -534,24 +711,9 @@ mod tests {
     #[test]
     fn coalesce_joins_the_same_track_across_small_gaps() {
         let merged = vec![
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 0.0,
-                end_secs: 2.0,
-                text: "first part".into(),
-            },
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 2.2,
-                end_secs: 4.0,
-                text: "second part".into(),
-            },
-            LabeledSegment {
-                speaker: "Track B".into(),
-                start_secs: 4.5,
-                end_secs: 5.0,
-                text: "charlie".into(),
-            },
+            labeled("Track A", 0.0, 2.0, "first part"),
+            labeled("Track A", 2.2, 4.0, "second part"),
+            labeled("Track B", 4.5, 5.0, "charlie"),
         ];
         let joined = coalesce(&merged, 1.0);
 
@@ -564,18 +726,8 @@ mod tests {
     #[test]
     fn coalesce_respects_the_gap_limit() {
         let merged = vec![
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 0.0,
-                end_secs: 2.0,
-                text: "a".into(),
-            },
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 30.0,
-                end_secs: 31.0,
-                text: "b".into(),
-            },
+            labeled("Track A", 0.0, 2.0, "a"),
+            labeled("Track A", 30.0, 31.0, "b"),
         ];
 
         assert_eq!(coalesce(&merged, 1.0).len(), 2);
@@ -588,26 +740,11 @@ mod tests {
     #[test]
     fn a_long_pause_breaks_a_line_even_within_one_track() {
         let merged = vec![
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 0.0,
-                end_secs: 4.0,
-                text: "alpha".into(),
-            },
+            labeled("Track A", 0.0, 4.0, "alpha"),
             // Two seconds later: still the same thought, so still one paragraph.
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 6.0,
-                end_secs: 8.0,
-                text: "carrying on".into(),
-            },
+            labeled("Track A", 6.0, 8.0, "carrying on"),
             // Six seconds after that: a real pause, so a new line and a new timestamp.
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 14.0,
-                end_secs: 16.0,
-                text: "something else".into(),
-            },
+            labeled("Track A", 14.0, 16.0, "something else"),
         ];
 
         let joined = coalesce(&merged, pause_break_gap());
@@ -630,20 +767,10 @@ mod tests {
     fn a_five_second_pause_still_breaks_after_vad_padding_eats_into_it() {
         let padding = crate::live::VAD_PADDING_SECS;
         let merged = vec![
-            LabeledSegment {
-                speaker: "Track A".into(),
-                start_secs: 0.0,
-                // The region ran 0.2 s past where the speech actually stopped.
-                end_secs: 4.0 + padding,
-                text: "before the pause".into(),
-            },
-            LabeledSegment {
-                speaker: "Track A".into(),
-                // Five seconds of real silence, and the next region began 0.2 s early.
-                start_secs: 9.0 - padding,
-                end_secs: 11.0,
-                text: "after the pause".into(),
-            },
+            // The region ran 0.2 s past where the speech actually stopped.
+            labeled("Track A", 0.0, 4.0 + padding, "before the pause"),
+            // Five seconds of real silence, and the next region began 0.2 s early.
+            labeled("Track A", 9.0 - padding, 11.0, "after the pause"),
         ];
 
         let measured = merged[1].start_secs - merged[0].end_secs;
@@ -794,5 +921,242 @@ mod tests {
     fn srt_timestamps_are_well_formed() {
         assert_eq!(srt_timestamp(0.0), "00:00:00,000");
         assert_eq!(srt_timestamp(3_661.5), "01:01:01,500");
+    }
+
+    fn token(text: &str, p: f32, t0: f64, t1: f64) -> Token {
+        Token {
+            text: text.to_string(),
+            special: false,
+            p,
+            t0_secs: Some(t0),
+            t1_secs: Some(t1),
+        }
+    }
+
+    fn special(text: &str) -> Token {
+        Token {
+            text: text.to_string(),
+            special: true,
+            p: 1.0,
+            t0_secs: None,
+            t1_secs: None,
+        }
+    }
+
+    fn word(text: &str, confidence: f64) -> Word {
+        Word {
+            text: text.to_string(),
+            start_secs: 0.0,
+            end_secs: 0.0,
+            confidence,
+        }
+    }
+
+    #[test]
+    fn tokens_are_grouped_into_words_at_leading_spaces() {
+        // "hello wonderful world." as whisper emits it: a word split into pieces, and the
+        // full stop as a token of its own.
+        let tokens = [
+            special("<|0.00|>"),
+            token(" hello", 0.9, 0.0, 0.3),
+            token(" wonder", 0.8, 0.3, 0.6),
+            token("ful", 0.4, 0.6, 0.8),
+            token(" world", 0.95, 0.8, 1.1),
+            token(".", 0.99, 1.1, 1.2),
+            special("<|1.20|>"),
+        ];
+
+        let words = words_from_tokens(&tokens);
+
+        let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+        assert_eq!(texts, ["hello", "wonderful", "world."]);
+        // The weakest piece sets the word's confidence, and the pieces' timing spans it.
+        assert!((words[1].confidence - 0.4).abs() < 1e-6);
+        assert_eq!(words[1].start_secs, 0.3);
+        assert_eq!(words[1].end_secs, 0.8);
+        // Punctuation joins the word before it and can only lower its score, never raise.
+        assert!((words[2].confidence - 0.95).abs() < 1e-6);
+        assert_eq!(words[2].end_secs, 1.2);
+        assert!((words[0].confidence - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn control_tokens_and_blanks_are_not_words() {
+        let tokens = [
+            special("<|en|>"),
+            token("   ", 0.1, 0.0, 0.0),
+            token(" only", 0.7, 0.0, 0.5),
+            special("<|endoftext|>"),
+        ];
+        let words = words_from_tokens(&tokens);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].text, "only");
+        assert!((words[0].confidence - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn segment_confidence_is_the_geometric_mean_of_its_words() {
+        assert_eq!(confidence_of(&[]), 1.0);
+        let words = [word("a", 0.25), word("b", 1.0)];
+        assert!((confidence_of(&words) - 0.5).abs() < 1e-9);
+        // A word the model gave no probability at all still yields a number, not -inf.
+        let floored = confidence_of(&[word("a", 0.0), word("b", 1.0)]);
+        assert!(floored > 0.0 && floored < 0.001, "got {floored}");
+    }
+
+    #[test]
+    fn coalesce_carries_words_and_rescores_the_joined_block() {
+        let mut first = labeled("Track A", 0.0, 2.0, "first part");
+        first.words = vec![word("first", 0.9), word("part", 0.9)];
+        first.confidence = confidence_of(&first.words);
+        first.no_speech = 0.1;
+        let mut second = labeled("Track A", 2.2, 4.0, "second part");
+        second.words = vec![word("second", 0.3), word("part", 0.9)];
+        second.confidence = confidence_of(&second.words);
+        second.no_speech = 0.4;
+
+        let joined = coalesce(&[first, second], 1.0);
+
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].words.len(), 4);
+        let expected = confidence_of(&joined[0].words);
+        assert!((joined[0].confidence - expected).abs() < 1e-12);
+        assert!(
+            joined[0].confidence < 0.9,
+            "the weak word must pull the block down"
+        );
+        assert_eq!(joined[0].no_speech, 0.4);
+    }
+
+    #[test]
+    fn coalesce_without_words_weights_the_scalar_scores_equally() {
+        let mut first = labeled("Track A", 0.0, 2.0, "first");
+        first.confidence = 0.25;
+        let mut second = labeled("Track A", 2.2, 4.0, "second");
+        second.confidence = 1.0;
+
+        let joined = coalesce(&[first, second], 1.0);
+
+        assert_eq!(joined.len(), 1);
+        assert!(joined[0].words.is_empty());
+        assert!((joined[0].confidence - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn labeled_segments_round_trip_through_json() {
+        let mut segment = labeled("Track A", 1.5, 3.0, "hello there");
+        segment.confidence = 0.75;
+        segment.no_speech = 0.05;
+        segment.words = vec![word("hello", 0.8), word("there", 0.75)];
+
+        let json = to_json(std::slice::from_ref(&segment)).unwrap();
+        let back: Vec<LabeledSegment> = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(back, vec![segment]);
+    }
+
+    #[test]
+    fn transcripts_written_before_scores_existed_still_load() {
+        // The shape the CLI wrote before confidence was recorded.
+        let json = r#"[{"speaker":"Track A","start_secs":0.0,"end_secs":1.0,"text":"old"}]"#;
+        let back: Vec<LabeledSegment> = serde_json::from_str(json).unwrap();
+
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].confidence, 1.0);
+        assert_eq!(back[0].no_speech, 0.0);
+        assert!(back[0].words.is_empty());
+    }
+
+    #[test]
+    fn empty_word_lists_are_left_out_of_the_json() {
+        let json = to_json(&[labeled("Track A", 0.0, 1.0, "plain")]).unwrap();
+        assert!(!json.contains("\"words\""));
+        assert!(json.contains("\"confidence\": 1.0"));
+    }
+}
+
+/// Bytes of a text token that has not decoded to a string yet.
+///
+/// Whisper's vocabulary is byte-level: a token can hold half of a multi-byte character,
+/// and the other half arrives in the next one. This gathers them until the bytes are a
+/// string, and keeps the lowest probability and the outer timestamps of the pieces.
+#[derive(Default)]
+pub struct PendingToken {
+    bytes: Vec<u8>,
+    p: Option<f32>,
+    t0_secs: Option<f64>,
+    t1_secs: Option<f64>,
+}
+
+impl PendingToken {
+    pub fn push(&mut self, bytes: &[u8], p: f32, t0_secs: Option<f64>, t1_secs: Option<f64>) {
+        self.bytes.extend_from_slice(bytes);
+        self.p = Some(self.p.map_or(p, |current| current.min(p)));
+        self.t0_secs = self.t0_secs.or(t0_secs);
+        self.t1_secs = t1_secs.or(self.t1_secs);
+    }
+
+    /// The gathered token, if its bytes decode.
+    pub fn take_if_complete(&mut self) -> Option<Token> {
+        if self.bytes.is_empty() || std::str::from_utf8(&self.bytes).is_err() {
+            return None;
+        }
+        self.take()
+    }
+
+    /// The gathered token as it stands, decoded leniently. For the end of a segment,
+    /// where nothing more is coming.
+    pub fn take(&mut self) -> Option<Token> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        let token = Token {
+            text: String::from_utf8_lossy(&self.bytes).into_owned(),
+            special: false,
+            p: self.p.unwrap_or(1.0),
+            t0_secs: self.t0_secs,
+            t1_secs: self.t1_secs,
+        };
+        *self = Self::default();
+        Some(token)
+    }
+}
+
+#[cfg(test)]
+mod pending_token_tests {
+    use super::*;
+
+    #[test]
+    fn a_character_split_across_tokens_becomes_one_token() {
+        // "é" is 0xC3 0xA9; whisper can emit the two bytes as two tokens.
+        let mut pending = PendingToken::default();
+        pending.push(b" caf", 0.9, Some(1.0), Some(1.2));
+        let first = pending.take_if_complete().expect("ascii decodes at once");
+        assert_eq!(first.text, " caf");
+        assert_eq!(first.p, 0.9);
+
+        pending.push(&[0xC3], 0.8, Some(1.2), Some(1.3));
+        assert!(
+            pending.take_if_complete().is_none(),
+            "half a character is not a token"
+        );
+        pending.push(&[0xA9], 0.6, None, Some(1.4));
+        let joined = pending
+            .take_if_complete()
+            .expect("the second byte completes it");
+        assert_eq!(joined.text, "é");
+        assert_eq!(joined.p, 0.6, "the weakest piece scores the character");
+        assert_eq!(joined.t0_secs, Some(1.2));
+        assert_eq!(joined.t1_secs, Some(1.4));
+        assert!(!joined.special);
+    }
+
+    #[test]
+    fn a_trailing_partial_is_taken_leniently() {
+        let mut pending = PendingToken::default();
+        pending.push(&[0xC3], 0.5, None, None);
+        let token = pending.take().expect("something was pending");
+        assert_eq!(token.text, "\u{FFFD}");
+        assert!(pending.take().is_none(), "taking empties it");
     }
 }
