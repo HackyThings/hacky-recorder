@@ -71,6 +71,14 @@ interface TranscriptLine {
   /** How likely the window held no speech at all; high beside text means invented. */
   no_speech: number;
   words: Word[];
+  /**
+   * Set when this line is something heard on the track rather than something said on
+   * it. Absent on every ordinary line, and on every transcript written before the tone
+   * pass existed.
+   */
+  event?: "laughter";
+  /** The event's score, 0 to 1. Only meaningful beside `event`. */
+  peak?: number;
 }
 
 interface Poll {
@@ -466,6 +474,8 @@ function groupBlocks(lines: TranscriptLine[]): TranscriptLine[] {
     const previous = blocks[blocks.length - 1];
     const continues =
       previous !== undefined &&
+      previous.event === undefined &&
+      line.event === undefined &&
       previous.track === line.track &&
       previous.provisional === line.provisional &&
       line.start_secs - previous.end_secs < PAUSE_BREAK_GAP_SECS;
@@ -691,6 +701,23 @@ function renderTranscript(): void {
   }
 
   for (const line of blocks) {
+    if (line.event !== undefined) {
+      const heard = document.createElement("div");
+      heard.className = "line event";
+      const score =
+        line.peak === undefined ? "" : ` (${line.peak.toFixed(2)})`;
+      heard.textContent = `${line.track} laughs${score}`;
+      heard.title =
+        "Heard by the audio tagger on this track. Most laughter does not follow " +
+        "anything funny, and quiet laughter is missed entirely.";
+      const time = document.createElement("span");
+      time.className = "time";
+      time.textContent = formatTime(line.start_secs);
+      heard.appendChild(time);
+      els.transcript.appendChild(heard);
+      continue;
+    }
+
     const block = document.createElement("div");
     block.className = line.provisional ? "line provisional" : "line";
 

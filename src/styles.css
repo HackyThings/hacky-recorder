@@ -621,3 +621,15 @@ mark {
   flex: 1;
   max-width: 320px;
 }
+
+/* A line the tone pass heard rather than one the speech pass transcribed. Set apart
+   from the words so it reads as an observation about the track, not as something
+   anyone said. */
+.line.event {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-style: italic;
+  opacity: 0.75;
+  padding: 0.15rem 0;
+}

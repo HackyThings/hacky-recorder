@@ -17,6 +17,7 @@ tauri-build = { version = "2", features = [] }
 [features]
 default = []
 transcribe = ["hacky-core/transcribe"]
+tone = ["hacky-core/tone"]
 vulkan = ["hacky-core/vulkan"]
 cuda = ["hacky-core/cuda"]
 

@@ -422,12 +422,7 @@ fn decode(
     Ok(segments)
 }
 
-/// One track's audio, handed to the batch pass. Mono at [`crate::TARGET_SAMPLE_RATE`].
-#[derive(Debug, Clone, Copy)]
-pub struct TrackAudio<'a> {
-    pub name: &'a str,
-    pub samples: &'a [f32],
-}
+pub use crate::TrackAudio;
 
 /// How far a batch pass has got. Reported once before any audio is decoded, then after
 /// every region of speech a worker finishes, then once more as each track completes.

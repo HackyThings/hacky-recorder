@@ -30,6 +30,17 @@ pub mod transcribe;
 
 pub use error::{Error, Result};
 
+/// One track's audio, handed to a pass that runs once recording has stopped. Mono at
+/// [`TARGET_SAMPLE_RATE`].
+///
+/// Shared rather than owned by one pass: the speech pass and the tone pass both run over
+/// exactly this, from the same buffers, so a front end prepares a track's audio once.
+#[derive(Debug, Clone, Copy)]
+pub struct TrackAudio<'a> {
+    pub name: &'a str,
+    pub samples: &'a [f32],
+}
+
 /// Sample rate every track is normalized to.
 ///
 /// Whisper resamples anything else to 16 kHz internally, so producing it up front

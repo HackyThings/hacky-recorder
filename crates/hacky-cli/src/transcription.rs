@@ -165,29 +165,76 @@ mod enabled {
             .context("failed to transcribe")?;
         println!();
 
+        let events = tone_pass(&audio);
         let merged = merge::merge(&transcripts);
         let joined = merge::coalesce(&merged, merge::pause_break_gap());
         let stem_path = summary.output_dir.join(&summary.stem);
-        write_formats(&stem_path, &summary.stem, &joined, formats)
+        write_formats(&stem_path, &summary.stem, &joined, events, formats)
+    }
+
+    /// Listen for laughter on every track, if this build can.
+    ///
+    /// Returns nothing at all rather than failing: the words are the point, and a
+    /// transcript missing its laughter is a far smaller loss than no transcript. The
+    /// reason is printed and logged so a missing model does not look like a silent room.
+    #[cfg_attr(not(feature = "tone"), allow(unused_variables))]
+    fn tone_pass(audio: &[TrackAudio<'_>]) -> Option<Vec<merge::LaughEvent>> {
+        #[cfg(not(feature = "tone"))]
+        {
+            None
+        }
+        #[cfg(feature = "tone")]
+        {
+            use hacky_core::tone::{ToneOptions, tag_tracks};
+            println!("Listening for laughter...");
+            match tag_tracks(audio, ToneOptions::default()) {
+                Ok(events) => {
+                    println!("  {} laugh event(s)", events.len());
+                    Some(events)
+                }
+                Err(error) => {
+                    eprintln!("  no laughter detection this run: {error}");
+                    tracing::warn!(%error, "tone pass skipped");
+                    None
+                }
+            }
+        }
     }
 
     /// Write the transcript in each requested format beside `stem_path`, returning the
     /// files written.
+    ///
+    /// `events` is `None` when no tone pass ran, and that is the difference between a
+    /// transcript that says nothing about laughter and one that claims there was none:
+    /// the legend is only written when there was actually something listening.
     fn write_formats(
         stem_path: &Path,
         title: &str,
         joined: &[merge::LabeledSegment],
+        events: Option<Vec<merge::LaughEvent>>,
         formats: &[String],
     ) -> Result<Vec<PathBuf>> {
+        let with_events = events.map(|events| {
+            let entries = merge::with_events(
+                joined.to_vec(),
+                events,
+                hacky_core::tone::DEFAULT_REACTION_LOOKBACK_SECS,
+            );
+            let legend = merge::Legend::for_threshold(hacky_core::tone::DEFAULT_THRESHOLD);
+            (entries, legend)
+        });
+
         let mut written = Vec::new();
         for name in formats {
             let Some(format) = merge::TranscriptFormat::parse(name) else {
                 bail!("unknown transcript format {name:?}; use markdown, srt, or json");
             };
             let path = stem_path.with_extension(format.extension());
-            let body = format
-                .render(joined, title)
-                .context("failed to encode the transcript as JSON")?;
+            let body = match &with_events {
+                Some((entries, legend)) => format.render_entries(entries, title, legend),
+                None => format.render(joined, title),
+            }
+            .context("failed to encode the transcript as JSON")?;
             std::fs::write(&path, body)
                 .with_context(|| format!("failed to write {}", path.display()))?;
             written.push(path);
@@ -233,13 +280,14 @@ mod enabled {
             .context("failed to transcribe")?;
         println!();
 
+        let events = tone_pass(&audio);
         let merged = merge::merge(&transcripts);
         let joined = merge::coalesce(&merged, merge::pause_break_gap());
         let title = output_stem
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "transcript".to_string());
-        write_formats(output_stem, &title, &joined, formats)
+        write_formats(output_stem, &title, &joined, events, formats)
     }
 }
 

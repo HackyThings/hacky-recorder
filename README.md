@@ -29,6 +29,9 @@ timestamp.
   seconds, not the session. A `recover` command rebuilds anything an interrupted run left
   behind.
 - **Local transcription** through whisper.cpp on your own GPU.
+- **Laughter events, optionally.** A second local model listens to each finished track
+  and notes where it heard laughing, as timed events beside the words. Off by default;
+  see [research/tone](research/tone) for what it detects and what it misses.
 - **A shared clock across tracks**, maintained against wall time rather than by counting
   samples, so tracks that line up at the start still line up an hour later.
 

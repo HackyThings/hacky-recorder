@@ -454,6 +454,62 @@ mod tagger {
 #[cfg(feature = "tone")]
 pub use tagger::ToneTagger;
 
+/// Run the tone pass over every finished track and return what it heard.
+///
+/// One tagger for the whole run, one stream per window. Tracks are scored in order and
+/// the events come back on one list, already sorted by time, ready for
+/// [`crate::merge::with_events`].
+///
+/// Failing here is not fatal to a recording. The caller is expected to log the error and
+/// write the transcript without events rather than lose the words as well — a transcript
+/// with no laughter in it is a smaller loss than no transcript.
+#[cfg(feature = "tone")]
+pub fn tag_tracks(
+    tracks: &[crate::TrackAudio<'_>],
+    options: ToneOptions,
+) -> crate::error::Result<Vec<crate::merge::LaughEvent>> {
+    use std::time::Instant;
+
+    let threshold = options.threshold;
+    let started = Instant::now();
+    let mut tagger = ToneTagger::load(options)?;
+    let mut events = Vec::new();
+
+    for track in tracks {
+        let track_started = Instant::now();
+        let scores = tagger.tag_track(track.samples, crate::TARGET_SAMPLE_RATE)?;
+        let found = episodes(&scores, threshold);
+
+        tracing::debug!(
+            track = track.name,
+            seconds = track.samples.len() as f64 / f64::from(crate::TARGET_SAMPLE_RATE),
+            windows = scores.len(),
+            episodes = found.len(),
+            elapsed_secs = track_started.elapsed().as_secs_f64(),
+            "tone pass finished a track"
+        );
+
+        events.extend(found.into_iter().map(|episode| crate::merge::LaughEvent {
+            speaker: track.name.to_string(),
+            event: crate::merge::EventKind::Laughter,
+            start_secs: episode.start_secs,
+            end_secs: episode.end_secs,
+            peak: episode.peak,
+            class: episode.class,
+        }));
+    }
+
+    events.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    tracing::info!(
+        tracks = tracks.len(),
+        events = events.len(),
+        threshold,
+        elapsed_secs = started.elapsed().as_secs_f64(),
+        "tone pass complete"
+    );
+    Ok(events)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

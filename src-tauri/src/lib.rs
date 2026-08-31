@@ -18,7 +18,7 @@ use tauri::ipc::Channel;
 
 use hacky_core::devices::{self, Endpoint};
 use hacky_core::live::LiveSegment;
-use hacky_core::merge::{LabeledSegment, TranscriptFormat, Word};
+use hacky_core::merge::{self, Entry, LabeledSegment, Legend, TranscriptFormat, Word};
 use hacky_core::monitor::WaveformPoint;
 use hacky_core::session::{Session, SessionConfig};
 use hacky_core::stream::{self, SessionManifest};
@@ -68,6 +68,13 @@ pub struct TranscriptLine {
     /// Per-word scores and times. Only the batch pass produces these.
     #[serde(default)]
     pub words: Vec<Word>,
+    /// Set when this line is something heard rather than something said. Absent on
+    /// every ordinary line, so a window that predates the tone pass is unaffected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<hacky_core::merge::EventKind>,
+    /// The event's score, from 0 to 1. Only meaningful beside `event`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak: Option<f32>,
 }
 
 fn one() -> f64 {
@@ -75,6 +82,30 @@ fn one() -> f64 {
 }
 
 impl TranscriptLine {
+    /// Every entry of a transcript as a line the window can show, events included.
+    fn from_entries(entries: Vec<Entry>) -> Vec<Self> {
+        entries
+            .into_iter()
+            .map(|entry| match entry {
+                Entry::Speech { segment, .. } => Self::from_labeled(segment),
+                Entry::Event(event) => Self {
+                    track: event.speaker,
+                    start_secs: event.start_secs,
+                    end_secs: event.end_secs,
+                    // What was heard, in the words the legend uses. Not a claim about
+                    // why it happened.
+                    text: "laughs".to_string(),
+                    provisional: false,
+                    confidence: 1.0,
+                    no_speech: 0.0,
+                    words: Vec::new(),
+                    event: Some(event.event),
+                    peak: Some(event.peak),
+                },
+            })
+            .collect()
+    }
+
     fn from_live(segment: LiveSegment) -> Self {
         Self {
             track: segment.track,
@@ -85,6 +116,8 @@ impl TranscriptLine {
             confidence: segment.confidence,
             no_speech: 0.0,
             words: Vec::new(),
+            event: None,
+            peak: None,
         }
     }
 
@@ -98,7 +131,35 @@ impl TranscriptLine {
             confidence: segment.confidence,
             no_speech: segment.no_speech,
             words: segment.words,
+            event: None,
+            peak: None,
         }
+    }
+
+    /// What the window is holding, back as transcript entries.
+    ///
+    /// Lossy on purpose, and only used for rendering what is on screen: the window does
+    /// not carry the copies of events listed under a line, so they do not come back.
+    /// The file on disk keeps them.
+    fn into_entries(lines: Vec<Self>) -> Vec<Entry> {
+        lines
+            .into_iter()
+            .map(|line| match (line.event, line.peak) {
+                (Some(event), peak) => Entry::Event(hacky_core::merge::LaughEvent {
+                    speaker: line.track,
+                    event,
+                    start_secs: line.start_secs,
+                    end_secs: line.end_secs,
+                    peak: peak.unwrap_or_default(),
+                    class: Default::default(),
+                }),
+                _ => Entry::Speech {
+                    segment: line.into_labeled(),
+                    tone: None,
+                    reactions: Vec::new(),
+                },
+            })
+            .collect()
     }
 
     fn into_labeled(self) -> LabeledSegment {
@@ -687,13 +748,46 @@ fn load_track(track: &SubjectTrack) -> Result<Vec<f32>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Listen for laughter on every track, if this build can and the config asks for it.
+///
+/// Returns nothing rather than failing. The words are the point of the batch pass, and a
+/// transcript missing its laughter is a far smaller loss than no transcript at all, so a
+/// missing model or a tagger error is logged and the pass is skipped.
+#[cfg(feature = "transcribe")]
+#[cfg_attr(not(feature = "tone"), allow(unused_variables))]
+fn tone_pass(audio: &[hacky_core::TrackAudio<'_>]) -> Option<Vec<hacky_core::merge::LaughEvent>> {
+    #[cfg(not(feature = "tone"))]
+    {
+        None
+    }
+    #[cfg(feature = "tone")]
+    {
+        let settings = config::load_config().config.tone;
+        if !settings.enabled {
+            return None;
+        }
+        let options = hacky_core::tone::ToneOptions {
+            threshold: settings.threshold,
+            ..hacky_core::tone::ToneOptions::default()
+        };
+        match hacky_core::tone::tag_tracks(audio, options) {
+            Ok(events) => Some(events),
+            Err(error) => {
+                tracing::warn!(%error, "tone pass skipped; transcript written without events");
+                None
+            }
+        }
+    }
+}
+
 /// Write the transcript files for a session: the formats asked for, and always JSON.
 ///
 /// JSON is what the session list opens and what a rename rewrites from. It is written
 /// last so a JSON failure does not leave the others behind it unwritten.
 fn write_transcript_files(
     subject: &BatchSubject,
-    joined: &[LabeledSegment],
+    entries: &[Entry],
+    legend: Option<&Legend>,
     formats: &[TranscriptFormat],
 ) -> Result<(), String> {
     let stem_path = subject.output_dir.join(&subject.stem);
@@ -707,9 +801,21 @@ fn write_transcript_files(
 
     for format in wanted {
         let path = stem_path.with_extension(format.extension());
-        let body = format
-            .render(joined, &subject.stem)
-            .map_err(|e| e.to_string())?;
+        let body = match legend {
+            Some(legend) => format.render_entries(entries, &subject.stem, legend),
+            // No pass ran, so nothing claims one did: the plain list of lines.
+            None => {
+                let speech: Vec<LabeledSegment> = entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Speech { segment, .. } => Some(segment.clone()),
+                        Entry::Event(_) => None,
+                    })
+                    .collect();
+                format.render(&speech, &subject.stem)
+            }
+        }
+        .map_err(|e| e.to_string())?;
         std::fs::write(&path, body)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
     }
@@ -813,16 +919,20 @@ fn run_batch_pass(
     };
     report("writing", "", track_count, 1.0);
 
+    let events = tone_pass(&audio);
     let merged = merge::merge(&transcripts);
     let joined = merge::coalesce(&merged, merge::pause_break_gap());
-    write_transcript_files(subject, &joined, &formats)?;
+    let legend = events
+        .is_some()
+        .then(|| Legend::for_threshold(hacky_core::tone::DEFAULT_THRESHOLD));
+    let entries = merge::with_events(
+        joined.clone(),
+        events.unwrap_or_default(),
+        hacky_core::tone::DEFAULT_REACTION_LOOKBACK_SECS,
+    );
+    write_transcript_files(subject, &entries, legend.as_ref(), &formats)?;
 
-    Ok(Some(
-        joined
-            .into_iter()
-            .map(TranscriptLine::from_labeled)
-            .collect(),
-    ))
+    Ok(Some(TranscriptLine::from_entries(entries)))
 }
 
 #[cfg(not(feature = "transcribe"))]
@@ -846,6 +956,17 @@ fn render_transcript(
 ) -> Result<String, String> {
     let format = TranscriptFormat::parse(&format)
         .ok_or_else(|| format!("unknown transcript format {format:?}"))?;
+
+    // Events on screen mean a tone pass produced them, so the rendering says so. With
+    // none, this is the transcript it always was.
+    if lines.iter().any(|line| line.event.is_some()) {
+        let entries = TranscriptLine::into_entries(lines);
+        let legend = Legend::for_threshold(hacky_core::tone::DEFAULT_THRESHOLD);
+        return format
+            .render_entries(&entries, &title, &legend)
+            .map_err(|e| e.to_string());
+    }
+
     let segments: Vec<LabeledSegment> = lines
         .into_iter()
         .map(TranscriptLine::into_labeled)
@@ -941,11 +1062,11 @@ fn open_session(
     let subject = BatchSubject::from_manifest(&manifest, &dir);
 
     let lines = match std::fs::read_to_string(subject.transcript_path()) {
-        Ok(json) => serde_json::from_str::<Vec<LabeledSegment>>(&json)
-            .map_err(|e| format!("could not parse the transcript for {stem}: {e}"))?
-            .into_iter()
-            .map(TranscriptLine::from_labeled)
-            .collect(),
+        Ok(json) => {
+            let (_legend, entries) = merge::parse_transcript(&json)
+                .map_err(|e| format!("could not parse the transcript for {stem}: {e}"))?;
+            TranscriptLine::from_entries(entries)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(format!("could not read the transcript for {stem}: {error}")),
     };
@@ -1022,13 +1143,9 @@ fn rename_speaker(state: State<'_, AppState>, from: String, to: String) -> Resul
     if transcript_path.exists() {
         let json = std::fs::read_to_string(&transcript_path)
             .map_err(|e| format!("could not read {}: {e}", transcript_path.display()))?;
-        let mut segments: Vec<LabeledSegment> = serde_json::from_str(&json)
+        let (legend, mut entries) = merge::parse_transcript(&json)
             .map_err(|e| format!("could not parse {}: {e}", transcript_path.display()))?;
-        for segment in &mut segments {
-            if segment.speaker == from {
-                segment.speaker = to.clone();
-            }
-        }
+        merge::rename_speaker(&mut entries, &from, &to);
         let stem_path = subject.output_dir.join(&subject.stem);
         let mut formats = vec![TranscriptFormat::Json];
         for format in [TranscriptFormat::Markdown, TranscriptFormat::Srt] {
@@ -1036,7 +1153,7 @@ fn rename_speaker(state: State<'_, AppState>, from: String, to: String) -> Resul
                 formats.push(format);
             }
         }
-        write_transcript_files(subject, &segments, &formats)?;
+        write_transcript_files(subject, &entries, legend.as_ref(), &formats)?;
     }
 
     // The manifest, so the session list shows the new name.

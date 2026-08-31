@@ -19,6 +19,19 @@ output_dir = "recordings"
 # Run the live preview while recording. Needs a build with transcription support.
 live_transcript = true
 
+[tone]
+# Listen to each finished track for laughter and write what was heard into the
+# transcript, beside the words. Needs a build with tone support and the tagging model
+# (.\scripts	one-model.ps1); off here so that neither missing piece turns into a
+# feature that silently does nothing.
+enabled = false
+
+# Score at or above which a window counts as laughing, from 0 to 1. The default was
+# measured against a public annotated corpus: about 0.99 precision, and most laughs of
+# three seconds or longer found. Lower finds more short laughs and more things that were
+# not laughs at all. See research/tone/README.md before changing it.
+threshold = 0.15
+
 # One [[tracks]] entry per row in the left pane, in order. Leaving every entry out
 # gives a single input track; an explicit empty list `tracks = []` gives none.
 

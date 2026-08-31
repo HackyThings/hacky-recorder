@@ -11,6 +11,9 @@
 #   .\scripts\build-transcribe.ps1 -Backend cuda
 #   .\scripts\build-transcribe.ps1 -Clean       # after changing generator or backend
 
+# CmdletBinding so a misspelled switch is an error rather than an argument this script
+# silently ignores while building something other than what was asked for.
+[CmdletBinding()]
 param(
     [ValidateSet("vulkan", "cuda", "cpu")]
     [string]$Backend = "vulkan",
@@ -18,7 +21,10 @@ param(
     # Remove whisper.cpp's build directories first. A CMake cache remembers which
     # generator produced it, so switching generators or backends fails against a stale one
     # with errors that look unrelated to the change.
-    [switch]$Clean
+    [switch]$Clean,
+    # Also detect laughter on each track, through sherpa-onnx on the CPU. Links
+    # dynamically, so the build drops its DLLs beside the exe.
+    [switch]$Tone
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,6 +44,7 @@ if ($Clean) {
 }
 
 $features = if ($Backend -eq "cpu") { "transcribe" } else { "transcribe,$Backend" }
+if ($Tone) { $features = "$features,tone" }
 
 $profileArgs = @("--release")
 if ($Debug) { $profileArgs = @() }

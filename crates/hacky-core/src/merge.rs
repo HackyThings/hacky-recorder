@@ -475,7 +475,7 @@ impl Entry {
 
 /// What the numbers in this file mean, written into the file itself.
 ///
-/// A transcript can outlive every conversation about how it was made, and a laugh
+/// A transcript outlives whatever anyone remembers about how it was made, and a laugh
 /// event is easy to over-read: most laughter does not follow anything funny, and the
 /// quiet half of it is never detected at all. Both facts travel with the data.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -598,6 +598,32 @@ pub fn with_events(
     // were added in: the line first, then what was heard over it.
     entries.sort_by(|a, b| a.start_secs().total_cmp(&b.start_secs()));
     entries
+}
+
+/// Rename a track everywhere its name appears in a transcript.
+///
+/// A track label turns up in four places once there are events: on a line, on an event,
+/// and on the copies of events listed under a line. Renaming lives here so a caller
+/// cannot know about three of them and miss the fourth.
+pub fn rename_speaker(entries: &mut [Entry], from: &str, to: &str) {
+    let rename = |name: &mut String| {
+        if name == from {
+            *name = to.to_string();
+        }
+    };
+    for entry in entries {
+        match entry {
+            Entry::Speech {
+                segment, reactions, ..
+            } => {
+                rename(&mut segment.speaker);
+                for reaction in reactions {
+                    rename(&mut reaction.speaker);
+                }
+            }
+            Entry::Event(event) => rename(&mut event.speaker),
+        }
+    }
 }
 
 /// Render entries as Markdown, with events on their own line.
@@ -1431,6 +1457,49 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn renaming_a_track_reaches_events_and_reaction_copies() {
+        // Renaming used to read a transcript as a plain list of lines, which a file with
+        // events will not parse as at all, and which would have left an event carrying
+        // the old track name even if it had.
+        let mut entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 2.5, 3.5, 0.7)],
+            3.0,
+        );
+        rename_speaker(&mut entries, "Track B", "Track Bravo");
+
+        let Entry::Speech { reactions, .. } = &entries[0] else {
+            panic!("expected speech first");
+        };
+        assert_eq!(
+            reactions[0].speaker, "Track Bravo",
+            "the copy under the line"
+        );
+        assert_eq!(entries[1].speaker(), "Track Bravo", "the event itself");
+    }
+
+    #[test]
+    fn a_transcript_with_events_survives_being_read_and_written_again() {
+        // What renaming does: read the file, change a name, write it back.
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 2.5, 3.5, 0.7)],
+            3.0,
+        );
+        let legend = Legend::for_threshold(crate::tone::DEFAULT_THRESHOLD);
+        let json = entries_to_json(&entries, legend).unwrap();
+
+        let (legend, mut read_back) = parse_transcript(&json).unwrap();
+        rename_speaker(&mut read_back, "Track A", "Track Alpha");
+        let rewritten = entries_to_json(&read_back, legend.unwrap()).unwrap();
+
+        let (legend, again) = parse_transcript(&rewritten).unwrap();
+        assert!(legend.is_some(), "the legend survives a rewrite");
+        assert_eq!(again.len(), entries.len(), "and so does every entry");
+        assert_eq!(again[0].speaker(), "Track Alpha");
     }
 
     #[test]

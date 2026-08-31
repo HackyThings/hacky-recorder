@@ -29,6 +29,8 @@ const HEADER: &str = "# hacky-recorder local configuration. Machine-specific and
 pub struct AppConfig {
     #[serde(default)]
     pub session: SessionConfig,
+    #[serde(default)]
+    pub tone: ToneConfig,
     /// Absent from the file means "the default single track"; an explicit empty
     /// `tracks = []` means no tracks, and is kept as such.
     #[serde(default = "default_tracks")]
@@ -39,9 +41,38 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             session: SessionConfig::default(),
+            tone: ToneConfig::default(),
             tracks: default_tracks(),
         }
     }
+}
+
+/// Listening for laughter on each finished track.
+///
+/// Off unless asked for. The pass needs a model this program does not download by
+/// default, and a setting that silently does nothing because a file is missing is worse
+/// than one that was never switched on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToneConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Score at or above which a window counts as laughing. The default is the measured
+    /// one; see research/tone/README.md before changing it.
+    #[serde(default = "default_tone_threshold")]
+    pub threshold: f32,
+}
+
+impl Default for ToneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold: default_tone_threshold(),
+        }
+    }
+}
+
+fn default_tone_threshold() -> f32 {
+    hacky_core::tone::DEFAULT_THRESHOLD
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,6 +256,10 @@ mod tests {
                 output_dir: "captures".to_string(),
                 live_transcript: false,
             },
+            tone: ToneConfig {
+                enabled: true,
+                threshold: 0.2,
+            },
             tracks: vec![
                 TrackConfig {
                     name: "Track A".to_string(),
@@ -238,6 +273,23 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn a_config_written_before_the_tone_pass_existed_still_loads() {
+        // Every config.toml on disk predates the [tone] table, and a missing table has
+        // to mean "off with the measured threshold", not a parse failure.
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        fs::write(
+            &path,
+            "[session]\noutput_dir = \"captures\"\nlive_transcript = true\n",
+        )
+        .unwrap();
+
+        let config = load(&path);
+        assert!(!config.tone.enabled);
+        assert_eq!(config.tone.threshold, hacky_core::tone::DEFAULT_THRESHOLD);
     }
 
     #[test]
