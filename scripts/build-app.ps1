@@ -13,6 +13,7 @@
 #   .\scripts\build-app.ps1 -Bundle          # also build the MSI and NSIS installers
 #   .\scripts\build-app.ps1 -Backend cuda
 #   .\scripts\build-app.ps1 -NoTranscribe    # recording only, much faster to build
+#   .\scripts\build-app.ps1 -Tone            # also listen for laughter on each track
 
 # CmdletBinding so a misspelled switch is an error. Without it a script quietly collects
 # unknown arguments in $args, and -Tone built a recorder with no tone support at all and
@@ -49,6 +50,13 @@ try {
     $features = if ($names.Count -gt 0) { @("--features", ($names -join ",")) } else { @() }
 
     $bundleArgs = if ($Bundle) { @() } else { @("--no-bundle") }
+
+    if ($Bundle -and $Tone) {
+        # The installers are built from a static resource list, and sherpa-onnx's DLLs
+        # arrive in whichever target directory this build used. Nothing copies them in,
+        # so an installed copy would start and then fail the moment the tone pass ran.
+        Write-Warning "-Bundle does not package the tone DLLs; the installed app will have no tone support. Run the exe from the build directory instead."
+    }
 
     # node_modules is gitignored, so a fresh clone has none. Without this, `npx tauri`
     # fetches a throwaway CLI and the Vite build then fails on missing typescript and
@@ -90,7 +98,7 @@ try {
         }
         $model = Join-Path $repo "models\sherpa-onnx-zipformer-small-audio-tagging-2024-04-15"
         if (-not (Test-Path $model)) {
-            Write-Host "  the tagging model is not downloaded yet: .\scripts	one-model.ps1" -ForegroundColor DarkGray
+            Write-Host "  the tagging model is not downloaded yet: .\scripts\tone-model.ps1" -ForegroundColor DarkGray
         }
     }
 }

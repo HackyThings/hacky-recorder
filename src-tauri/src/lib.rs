@@ -1238,3 +1238,76 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("failed to start the application");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(speaker: &str, start: f64, end: f64, text: &str) -> LabeledSegment {
+        LabeledSegment {
+            speaker: speaker.to_string(),
+            start_secs: start,
+            end_secs: end,
+            text: text.to_string(),
+            confidence: 1.0,
+            no_speech: 0.0,
+            words: Vec::new(),
+        }
+    }
+
+    fn laugh(speaker: &str, start: f64, end: f64) -> hacky_core::merge::LaughEvent {
+        hacky_core::merge::LaughEvent {
+            speaker: speaker.to_string(),
+            event: hacky_core::merge::EventKind::Laughter,
+            start_secs: start,
+            end_secs: end,
+            peak: 0.8,
+            class: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_window_is_given_events_as_well_as_speech() {
+        let entries = merge::with_events(
+            vec![segment("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 3.0, 4.0)],
+            3.0,
+        );
+        let lines = TranscriptLine::from_entries(entries);
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].event.is_none(), "the line that was said");
+        assert_eq!(lines[1].event, Some(hacky_core::merge::EventKind::Laughter));
+        assert_eq!(lines[1].track, "Track B");
+        assert_eq!(lines[1].peak, Some(0.8));
+    }
+
+    #[test]
+    fn an_event_line_survives_the_round_trip_through_the_window() {
+        // The window hands its lines back to render_transcript, and an event must come
+        // back as an event rather than as a line someone said.
+        let entries = merge::with_events(
+            vec![segment("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 3.0, 4.0)],
+            3.0,
+        );
+        let lines = TranscriptLine::from_entries(entries);
+        let back = TranscriptLine::into_entries(lines);
+
+        assert!(matches!(back[0], Entry::Speech { .. }));
+        match &back[1] {
+            Entry::Event(event) => assert_eq!(event.speaker, "Track B"),
+            Entry::Speech { .. } => panic!("an event came back as speech"),
+        }
+    }
+
+    #[test]
+    fn a_transcript_with_no_events_reaches_the_window_unchanged() {
+        let entries =
+            merge::with_events(vec![segment("Track A", 0.0, 2.0, "alpha")], Vec::new(), 3.0);
+        let lines = TranscriptLine::from_entries(entries);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].event.is_none());
+        assert_eq!(lines[0].text, "alpha");
+    }
+}

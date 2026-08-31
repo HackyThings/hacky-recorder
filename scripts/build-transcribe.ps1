@@ -11,9 +11,10 @@
 #   .\scripts\build-transcribe.ps1 -Backend cuda
 #   .\scripts\build-transcribe.ps1 -Clean       # after changing generator or backend
 
-# CmdletBinding so a misspelled switch is an error rather than an argument this script
-# silently ignores while building something other than what was asked for.
-[CmdletBinding()]
+# No [CmdletBinding()] here, unlike build-app.ps1: it would add the common -Debug
+# parameter, which collides with this script's own -Debug and makes the script refuse to
+# run at all. $Rest below does the same job — without it a script quietly collects an
+# unknown switch in $args and builds something other than what was asked for.
 param(
     [ValidateSet("vulkan", "cuda", "cpu")]
     [string]$Backend = "vulkan",
@@ -26,6 +27,14 @@ param(
     # dynamically, so the build drops its DLLs beside the exe.
     [switch]$Tone
 )
+
+# Anything PowerShell could not bind lands in $args, where it would otherwise be ignored
+# in silence. Checked by hand rather than with [CmdletBinding()] or a [Parameter()]
+# attribute: either one turns this into an advanced function, which adds a common -Debug
+# parameter that collides with this script's own and stops it running at all.
+if ($args.Count -gt 0) {
+    throw "unknown argument(s): $($args -join ' ')"
+}
 
 $ErrorActionPreference = "Stop"
 

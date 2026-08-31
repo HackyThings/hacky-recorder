@@ -32,6 +32,7 @@ crates/hacky-core/     the library. no UI, no Tauri
   merge.rs             interleaving per-track transcripts
   live.rs              live-pass windowing, quiet-point cuts, speech regions
   transcribe.rs        whisper.cpp, feature-gated
+  tone.rs              laughter events from an audio tagger, feature-gated
   writer.rs            WAV output
   session.rs           running N tracks as one recording
 crates/hacky-cli/      thin command line front end
@@ -45,7 +46,9 @@ src/                   the window itself, TypeScript
 ```
 
 `timeline.rs`, `merge.rs`, `monitor.rs`, `resample.rs`, `live.rs` and `writer.rs` carry no
-platform dependencies, so their tests run anywhere. `capture.rs`, `devices.rs` and `session.rs` are
+platform dependencies, so their tests run anywhere. `tone.rs` is split: the tagger is
+behind its feature, the windowing and episode logic are not, so they are tested with
+synthetic scores and no model. `capture.rs`, `devices.rs` and `session.rs` are
 `#[cfg(windows)]`.
 
 ## Commands
@@ -68,7 +71,10 @@ prerequisites:
 .\scripts\build-transcribe.ps1               # the CLI, vulkan (default)
 .\scripts\build-transcribe.ps1 -Backend cuda
 .\scripts\build-transcribe.ps1 -Clean        # after changing generator or backend
+.\scripts\build-transcribe.ps1 -Tone         # add laughter detection to the CLI
 .\scripts\build-app.ps1                      # the desktop app (NOT plain cargo, see below)
+.\scripts\build-app.ps1 -Tone                # add laughter detection to the app
+.\scripts\tone-model.ps1                     # the audio tagger, for laughter events
 .\scripts\models.ps1                          # download what is missing
 .\scripts\models.ps1 -Check                   # is anything outdated?
 .\scripts\models.ps1 -Update                  # fetch what changed upstream
@@ -115,6 +121,12 @@ would need its length written on close, which is exactly what a crash gets wrong
 signalling while the endpoint is idle, which is precisely when nothing is rendering to it.
 Polling makes silence indistinguishable from any other state, and the timeline
 reconstructs the gap from timestamps.
+
+**Laughter is an observation, never a verdict.** The tone pass reports that laughing was
+heard on a track, when, and how strongly. It never says anything was funny. The transcript
+carries a legend with the two things that would otherwise be misread: most laughter does
+not follow humour, and quiet laughter is missed entirely, so absence is weak evidence.
+Every threshold comes from `research/tone/`; do not retune one without repeating that work.
 
 **Two transcription passes.** A live pass over short windows for immediate feedback, then
 an authoritative batch pass over each complete track once recording stops. Whisper
