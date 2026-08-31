@@ -395,6 +395,241 @@ pub fn coalesce(segments: &[LabeledSegment], max_gap_secs: f64) -> Vec<LabeledSe
     out
 }
 
+/// The kinds of thing the tone pass can report hearing.
+///
+/// One variant today. It is a field rather than an implied fact so a reader can switch
+/// on it, and so adding a kind later does not change the shape of what is already written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Laughter,
+}
+
+/// Laughing, heard on one track, at a time.
+///
+/// The speaker is the track it was captured from, not a guess about who made the sound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaughEvent {
+    pub speaker: String,
+    pub event: EventKind,
+    pub start_secs: f64,
+    pub end_secs: f64,
+    /// Highest window score across the event, from 0 to 1.
+    pub peak: f32,
+    /// Which laugh class scored highest.
+    pub class: crate::tone::LaughClass,
+}
+
+/// Laughing that overlapped this track's own speech.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LaughOverlap {
+    pub from_secs: f64,
+    pub to_secs: f64,
+    pub peak: f32,
+}
+
+/// What the tone pass noticed about a line, as opposed to about the track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToneNote {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub laughing_while_speaking: Option<LaughOverlap>,
+}
+
+/// One thing in a transcript: something said, or something heard.
+///
+/// Untagged on purpose, so a reader that does not care about events sees the same
+/// segment objects it always saw. The two variants are told apart by their required
+/// fields: speech has `text` and an event has `event`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Entry {
+    Speech {
+        #[serde(flatten)]
+        segment: LabeledSegment,
+        /// Set when this track was laughing while this line was being said.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<ToneNote>,
+        /// Laughter on *other* tracks that started shortly after this line ended.
+        /// A convenience copy; the event's own entry in the stream is the record.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reactions: Vec<LaughEvent>,
+    },
+    Event(LaughEvent),
+}
+
+impl Entry {
+    pub fn start_secs(&self) -> f64 {
+        match self {
+            Self::Speech { segment, .. } => segment.start_secs,
+            Self::Event(event) => event.start_secs,
+        }
+    }
+
+    pub fn speaker(&self) -> &str {
+        match self {
+            Self::Speech { segment, .. } => &segment.speaker,
+            Self::Event(event) => &event.speaker,
+        }
+    }
+}
+
+/// What the numbers in this file mean, written into the file itself.
+///
+/// A transcript can outlive every conversation about how it was made, and a laugh
+/// event is easy to over-read: most laughter does not follow anything funny, and the
+/// quiet half of it is never detected at all. Both facts travel with the data.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Legend {
+    pub laughter: String,
+    pub reactions: String,
+}
+
+impl Legend {
+    /// The wording shipped with a transcript whose events came from the default
+    /// threshold. The measured figures are from `research/tone/README.md`.
+    pub fn for_threshold(threshold: f32) -> Self {
+        Self {
+            laughter: format!(
+                "Laugh events come from an audio tagger (zipformer-small, {window} s windows, \
+                 threshold {threshold}) run over each track separately, so the track label on an \
+                 event says where it was captured, not who it sounded like. Measured against a \
+                 public annotated corpus: about 0.99 precision, about 0.86 recall on laughs of \
+                 three seconds or longer, and much lower on shorter ones — quiet chuckles and \
+                 breath-laughs are missed entirely. Absence of an event is therefore weak \
+                 evidence. Published work puts laughter that follows humour at under a fifth of \
+                 all laughter, so an event is acoustic evidence, not a verdict about what was \
+                 said.",
+                window = crate::tone::WINDOW_SECS,
+            ),
+            reactions: format!(
+                "A laugh on another track that began within {lookback} s of a line ending is \
+                 listed under that line, by clock alone. Nothing checks whether it had anything \
+                 to do with the line; that is the reader's call.",
+                lookback = crate::tone::DEFAULT_REACTION_LOOKBACK_SECS,
+            ),
+        }
+    }
+}
+
+/// A transcript that has been through the tone pass.
+///
+/// Only written when the pass actually ran. A legend describing a pass that did not
+/// happen would be worse than no legend, so a transcript without events keeps the plain
+/// array of segments it has always been.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TranscriptDocument {
+    pub legend: Legend,
+    pub segments: Vec<Entry>,
+}
+
+/// Either shape a transcript file can have.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AnyTranscript {
+    WithEvents(TranscriptDocument),
+    SpeechOnly(Vec<Entry>),
+}
+
+/// Read a transcript written by any version of this program.
+///
+/// Files written before the tone pass existed are a bare array of segments; files
+/// written by a run that had events are an object with a legend. Both come back as
+/// entries, so a reader never has to know which it was handed.
+pub fn parse_transcript(json: &str) -> serde_json::Result<(Option<Legend>, Vec<Entry>)> {
+    Ok(match serde_json::from_str::<AnyTranscript>(json)? {
+        AnyTranscript::WithEvents(document) => (Some(document.legend), document.segments),
+        AnyTranscript::SpeechOnly(entries) => (None, entries),
+    })
+}
+
+/// Interleave speech and laugh events onto one ordered list.
+///
+/// Every event appears in the stream in its own right. Two conveniences are layered on
+/// top for a reader working line by line: laughter that overlapped a line on the *same*
+/// track is noted on that line, and laughter on *other* tracks shortly after a line
+/// ended is copied under it. Both are mechanical — overlap and elapsed time — and the
+/// legend says so.
+pub fn with_events(
+    segments: Vec<LabeledSegment>,
+    events: Vec<LaughEvent>,
+    lookback_secs: f64,
+) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = segments
+        .into_iter()
+        .map(|segment| {
+            // Laughing on this track while this line was being said.
+            let overlap = events
+                .iter()
+                .filter(|event| {
+                    event.speaker == segment.speaker
+                        && event.start_secs < segment.end_secs
+                        && event.end_secs > segment.start_secs
+                })
+                .max_by(|a, b| a.peak.total_cmp(&b.peak))
+                .map(|event| LaughOverlap {
+                    from_secs: event.start_secs,
+                    to_secs: event.end_secs,
+                    peak: event.peak,
+                });
+
+            // Laughing on another track, just after this line ended.
+            let reactions: Vec<LaughEvent> = events
+                .iter()
+                .filter(|event| {
+                    event.speaker != segment.speaker
+                        && event.start_secs >= segment.end_secs
+                        && event.start_secs - segment.end_secs <= lookback_secs
+                })
+                .cloned()
+                .collect();
+
+            Entry::Speech {
+                segment,
+                tone: overlap.map(|overlap| ToneNote {
+                    laughing_while_speaking: Some(overlap),
+                }),
+                reactions,
+            }
+        })
+        .collect();
+
+    entries.extend(events.into_iter().map(Entry::Event));
+    // Stable, so a line and an event that begin at the same instant keep the order they
+    // were added in: the line first, then what was heard over it.
+    entries.sort_by(|a, b| a.start_secs().total_cmp(&b.start_secs()));
+    entries
+}
+
+/// Render entries as Markdown, with events on their own line.
+pub fn entries_to_markdown(entries: &[Entry], title: &str) -> String {
+    let mut out = format!("# {title}\n\n");
+    for entry in entries {
+        match entry {
+            Entry::Speech { segment, .. } => out.push_str(&format!(
+                "**{}** [{}]\n\n{}\n\n",
+                segment.speaker,
+                timestamp(segment.start_secs),
+                segment.text
+            )),
+            Entry::Event(event) => out.push_str(&format!(
+                "*{} laughs [{}] ({:.2})*\n\n",
+                event.speaker,
+                timestamp(event.start_secs),
+                event.peak
+            )),
+        }
+    }
+    out
+}
+
+/// Render a transcript that has events, as JSON with its legend.
+pub fn entries_to_json(entries: &[Entry], legend: Legend) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(&TranscriptDocument {
+        legend,
+        segments: entries.to_vec(),
+    })
+}
+
 pub fn to_markdown(segments: &[LabeledSegment], title: &str) -> String {
     let mut out = format!("# {title}\n\n");
     for segment in segments {
@@ -463,6 +698,32 @@ impl TranscriptFormat {
             Self::Markdown => to_markdown(segments, title),
             Self::Srt => to_srt(segments),
             Self::Json => to_json(segments)?,
+        })
+    }
+
+    /// Render a transcript that has been through the tone pass.
+    ///
+    /// Subtitles stay speech only: a subtitle track exists to be read along with the
+    /// audio, and the audio already contains the laughing.
+    pub fn render_entries(
+        self,
+        entries: &[Entry],
+        title: &str,
+        legend: &Legend,
+    ) -> serde_json::Result<String> {
+        Ok(match self {
+            Self::Markdown => entries_to_markdown(entries, title),
+            Self::Srt => {
+                let speech: Vec<LabeledSegment> = entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Speech { segment, .. } => Some(segment.clone()),
+                        Entry::Event(_) => None,
+                    })
+                    .collect();
+                to_srt(&speech)
+            }
+            Self::Json => entries_to_json(entries, legend.clone())?,
         })
     }
 }
@@ -1040,6 +1301,232 @@ mod tests {
         assert_eq!(joined.len(), 1);
         assert!(joined[0].words.is_empty());
         assert!((joined[0].confidence - 0.5).abs() < 1e-9);
+    }
+
+    fn laugh(speaker: &str, start: f64, end: f64, peak: f32) -> LaughEvent {
+        LaughEvent {
+            speaker: speaker.to_string(),
+            event: EventKind::Laughter,
+            start_secs: start,
+            end_secs: end,
+            peak,
+            class: crate::tone::LaughClass::Laughter,
+        }
+    }
+
+    #[test]
+    fn events_and_speech_interleave_by_time() {
+        let entries = with_events(
+            vec![
+                labeled("Track A", 0.0, 2.0, "alpha"),
+                labeled("Track A", 10.0, 11.0, "bravo"),
+            ],
+            vec![laugh("Track B", 5.0, 6.0, 0.5)],
+            3.0,
+        );
+        let order: Vec<_> = entries.iter().map(|e| e.start_secs()).collect();
+        assert_eq!(order, vec![0.0, 5.0, 10.0]);
+        assert!(matches!(entries[1], Entry::Event(_)));
+    }
+
+    #[test]
+    fn a_laugh_just_after_a_line_is_listed_under_it() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 3.0, 4.0, 0.6)],
+            3.0,
+        );
+        let Entry::Speech { reactions, .. } = &entries[0] else {
+            panic!("expected speech first");
+        };
+        assert_eq!(reactions.len(), 1);
+        assert_eq!(reactions[0].speaker, "Track B");
+    }
+
+    #[test]
+    fn a_laugh_long_after_a_line_is_not_listed_under_it() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 30.0, 31.0, 0.6)],
+            3.0,
+        );
+        let Entry::Speech { reactions, .. } = &entries[0] else {
+            panic!("expected speech first");
+        };
+        assert!(reactions.is_empty());
+    }
+
+    #[test]
+    fn a_track_does_not_react_to_itself() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track A", 2.5, 3.0, 0.6)],
+            3.0,
+        );
+        let Entry::Speech {
+            reactions, tone, ..
+        } = &entries[0]
+        else {
+            panic!("expected speech first");
+        };
+        assert!(reactions.is_empty(), "own laughter is not a reaction");
+        assert!(tone.is_none(), "it did not overlap the line either");
+    }
+
+    #[test]
+    fn laughing_over_your_own_line_is_noted_on_it() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 5.0, "alpha")],
+            vec![laugh("Track A", 4.0, 6.0, 0.42)],
+            3.0,
+        );
+        let Entry::Speech { tone, .. } = &entries[0] else {
+            panic!("expected speech first");
+        };
+        let overlap = tone
+            .as_ref()
+            .unwrap()
+            .laughing_while_speaking
+            .as_ref()
+            .unwrap();
+        assert_eq!(overlap.from_secs, 4.0);
+        assert_eq!(overlap.peak, 0.42);
+    }
+
+    #[test]
+    fn the_loudest_overlapping_laugh_is_the_one_noted() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 10.0, "alpha")],
+            vec![
+                laugh("Track A", 1.0, 2.0, 0.2),
+                laugh("Track A", 5.0, 6.0, 0.9),
+            ],
+            3.0,
+        );
+        let Entry::Speech { tone, .. } = &entries[0] else {
+            panic!("expected speech first");
+        };
+        assert_eq!(
+            tone.as_ref()
+                .unwrap()
+                .laughing_while_speaking
+                .as_ref()
+                .unwrap()
+                .peak,
+            0.9
+        );
+    }
+
+    #[test]
+    fn every_event_is_in_the_stream_even_when_also_noted_on_a_line() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 5.0, "alpha")],
+            vec![laugh("Track A", 1.0, 2.0, 0.5)],
+            3.0,
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| matches!(e, Entry::Event(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_transcript_with_events_round_trips() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 2.5, 3.5, 0.7)],
+            3.0,
+        );
+        let legend = Legend::for_threshold(crate::tone::DEFAULT_THRESHOLD);
+        let json = entries_to_json(&entries, legend.clone()).unwrap();
+        let (read_legend, back) = parse_transcript(&json).unwrap();
+        assert_eq!(read_legend.as_ref(), Some(&legend));
+        assert_eq!(back, entries);
+    }
+
+    #[test]
+    fn a_transcript_written_before_events_existed_still_reads() {
+        // Exactly what older runs wrote: a bare array, no legend, no event fields.
+        let old = r#"[
+            {"speaker":"Track A","start_secs":0.0,"end_secs":2.0,"text":"alpha",
+             "confidence":0.9,"no_speech":0.01}
+        ]"#;
+        let (legend, entries) = parse_transcript(old).unwrap();
+        assert!(legend.is_none(), "no pass ran, so no legend is claimed");
+        assert_eq!(entries.len(), 1);
+        let Entry::Speech {
+            segment,
+            tone,
+            reactions,
+        } = &entries[0]
+        else {
+            panic!("expected speech");
+        };
+        assert_eq!(segment.text, "alpha");
+        assert!(tone.is_none());
+        assert!(reactions.is_empty());
+    }
+
+    #[test]
+    fn speech_without_events_serialises_exactly_as_it_used_to() {
+        // A reader that never heard of the tone pass must see no new fields.
+        let entries = with_events(vec![labeled("Track A", 0.0, 2.0, "alpha")], vec![], 3.0);
+        let json = serde_json::to_string(&entries).unwrap();
+        assert!(!json.contains("tone"), "{json}");
+        assert!(!json.contains("reactions"), "{json}");
+        let plain = to_json(&[labeled("Track A", 0.0, 2.0, "alpha")]).unwrap();
+        let (a, b): (serde_json::Value, serde_json::Value) = (
+            serde_json::from_str(&json).unwrap(),
+            serde_json::from_str(&plain).unwrap(),
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn an_event_serialises_with_its_kind_and_class() {
+        let json = serde_json::to_string(&Entry::Event(laugh("Track B", 1.0, 2.0, 0.8))).unwrap();
+        assert!(json.contains(r#""event":"laughter""#), "{json}");
+        assert!(json.contains(r#""class":"laughter""#), "{json}");
+    }
+
+    #[test]
+    fn markdown_puts_events_in_line_with_the_speech() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 3.0, 4.0, 0.75)],
+            3.0,
+        );
+        let markdown = entries_to_markdown(&entries, "Session");
+        assert!(markdown.contains("**Track A**"), "{markdown}");
+        assert!(markdown.contains("*Track B laughs"), "{markdown}");
+        assert!(markdown.find("**Track A**") < markdown.find("*Track B laughs"));
+    }
+
+    #[test]
+    fn subtitles_leave_events_out() {
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 2.0, "alpha")],
+            vec![laugh("Track B", 3.0, 4.0, 0.75)],
+            3.0,
+        );
+        let legend = Legend::for_threshold(0.15);
+        let srt = TranscriptFormat::Srt
+            .render_entries(&entries, "Session", &legend)
+            .unwrap();
+        assert!(srt.contains("alpha"));
+        assert!(!srt.to_lowercase().contains("laugh"), "{srt}");
+    }
+
+    #[test]
+    fn the_legend_carries_both_things_a_reader_can_get_wrong() {
+        let legend = Legend::for_threshold(crate::tone::DEFAULT_THRESHOLD);
+        // That most laughter is not about humour, and that quiet laughter is missed.
+        assert!(legend.laughter.contains("under a fifth"));
+        assert!(legend.laughter.contains("missed entirely"));
+        assert!(legend.reactions.contains("reader's call"));
     }
 
     #[test]
