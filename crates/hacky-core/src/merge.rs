@@ -481,7 +481,10 @@ impl Entry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Legend {
     pub laughter: String,
-    pub reactions: String,
+    /// Absent when nothing in the file lists reactions. A legend is a description of what
+    /// is here, so describing a field that was never written would be its own small lie.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reactions: Option<String>,
 }
 
 impl Legend {
@@ -518,7 +521,7 @@ impl Legend {
                  laughter, so an event is acoustic evidence, not a verdict about what was said.",
                 window = crate::tone::WINDOW_SECS,
             ),
-            reactions: format!(
+            reactions: Some(format!(
                 "A laugh on another track is listed under the line it most plausibly followed: \
                  the last line to end that was already under way when the laugh began and had \
                  not finished more than {lookback} s before it, so laughter over the end of a \
@@ -526,8 +529,17 @@ impl Legend {
                  arithmetic and nothing else — whether the laugh had anything to do with the \
                  line is the reader's call.",
                 lookback = crate::tone::DEFAULT_REACTION_LOOKBACK_SECS,
-            ),
+            )),
         }
+    }
+
+    /// The same legend, minus the clause about reactions.
+    ///
+    /// For a rendering that carries the events but not the copies listed under a line —
+    /// the window's export, which never had them.
+    pub fn without_reactions(mut self) -> Self {
+        self.reactions = None;
+        self
     }
 }
 
@@ -1702,7 +1714,11 @@ mod tests {
         // That most laughter is not about humour, and that quiet laughter is missed.
         assert!(legend.laughter.contains("under a fifth"));
         assert!(legend.laughter.contains("missed entirely"));
-        assert!(legend.reactions.contains("reader's call"));
+        assert!(legend.reactions.as_ref().unwrap().contains("reader's call"));
+        assert!(
+            legend.clone().without_reactions().reactions.is_none(),
+            "a rendering with no reaction copies must not describe them"
+        );
     }
 
     #[test]

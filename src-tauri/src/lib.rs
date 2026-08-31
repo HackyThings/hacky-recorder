@@ -764,6 +764,7 @@ fn load_track(track: &SubjectTrack) -> Result<Vec<f32>, String> {
 #[cfg(feature = "transcribe")]
 #[cfg_attr(not(feature = "tone"), allow(unused_variables))]
 fn tone_pass(
+    state: &AppState,
     audio: &[hacky_core::TrackAudio<'_>],
 ) -> Option<(Vec<hacky_core::merge::LaughEvent>, f32)> {
     #[cfg(not(feature = "tone"))]
@@ -784,7 +785,7 @@ fn tone_pass(
             threshold: settings.threshold,
             ..hacky_core::tone::ToneOptions::default()
         };
-        match hacky_core::tone::tag_tracks(audio, options) {
+        match hacky_core::tone::tag_tracks(audio, options, Some(&state.cancel_batch)) {
             // The threshold travels with the events: the legend has to describe the pass
             // that actually ran, not the default it might not have used.
             Ok(events) => Some((events, settings.threshold)),
@@ -935,7 +936,7 @@ fn run_batch_pass(
     };
     report("writing", "", track_count, 1.0);
 
-    let events = tone_pass(&audio);
+    let events = tone_pass(state, &audio);
     let merged = merge::merge(&transcripts);
     let joined = merge::coalesce(&merged, merge::pause_break_gap());
     let legend = events
@@ -980,11 +981,14 @@ fn render_transcript(
         // The window does not carry the threshold its events were found at, so the
         // configured one is the closest thing to the truth available here. It is the same
         // value the pass read, unless it was edited in between.
+        // The window holds the events but not the reaction copies listed under a line, so
+        // the legend for this rendering does not describe them.
         let legend = Legend::for_threshold(
             config::read_settings(std::path::Path::new(config::CONFIG_FILE))
                 .tone
                 .threshold,
-        );
+        )
+        .without_reactions();
         return format
             .render_entries(&entries, &title, &legend)
             .map_err(|e| e.to_string());

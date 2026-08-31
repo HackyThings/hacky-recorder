@@ -529,19 +529,33 @@ pub use tagger::ToneTagger;
 /// Failing here is not fatal to a recording. The caller is expected to log the error and
 /// write the transcript without events rather than lose the words as well — a transcript
 /// with no laughter in it is a smaller loss than no transcript.
+/// `cancel` is polled between tracks. Setting it makes this return
+/// [`crate::Error::Cancelled`], the same way the speech pass reports being stopped.
 #[cfg(feature = "tone")]
 pub fn tag_tracks(
     tracks: &[crate::TrackAudio<'_>],
     options: ToneOptions,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> crate::error::Result<Vec<crate::merge::LaughEvent>> {
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
+
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
 
     let threshold = options.threshold;
     let started = Instant::now();
+    if cancelled() {
+        return Err(crate::error::Error::Cancelled);
+    }
     let mut tagger = ToneTagger::load(options)?;
     let mut events = Vec::new();
 
     for track in tracks {
+        // Between tracks rather than between windows: a window is a few milliseconds, and
+        // a track is where the minutes are.
+        if cancelled() {
+            return Err(crate::error::Error::Cancelled);
+        }
         let track_started = Instant::now();
         let scores = tagger.tag_track(track.samples, crate::TARGET_SAMPLE_RATE)?;
         let found = episodes(&scores, threshold);

@@ -187,7 +187,7 @@ mod enabled {
         {
             use hacky_core::tone::{ToneOptions, tag_tracks};
             println!("Listening for laughter...");
-            match tag_tracks(audio, ToneOptions::default()) {
+            match tag_tracks(audio, ToneOptions::default(), None) {
                 Ok(events) => {
                     println!("  {} laugh event(s)", events.len());
                     Some(events)
