@@ -1,0 +1,10 @@
+# Everything the scripts download or generate stays out of the repo: corpus audio,
+# model weights, tagger output, third-party binaries, and the venv. The scripts and
+# the measured findings in README.md are the research; the data is reproducible.
+out/
+icsi/
+tools/
+models/
+.venv/
+__pycache__/
+audio*/

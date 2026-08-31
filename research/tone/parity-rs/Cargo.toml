@@ -1,0 +1,14 @@
+# Standalone research spike: numerical parity between sherpa-rs and the Python
+# sherpa-onnx used in the tone research. Deliberately NOT a member of the main
+# workspace - sherpa-rs must not enter the product's dependency tree.
+[package]
+name = "tone-parity"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sherpa-rs-sys = "0.6.8"
+hound = "3"
+
+[workspace]
