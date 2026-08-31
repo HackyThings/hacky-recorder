@@ -32,6 +32,13 @@ enabled = false
 # not laughs at all. See research/tone/README.md before changing it.
 threshold = 0.15
 
+[export]
+# Where the last transcript saved out of the format viewer went, so the next Save opens
+# in the same place. The app writes this itself; empty means it has not been used yet,
+# and the dialog opens on the output folder above. A folder that no longer exists is
+# treated as empty rather than being offered.
+last_dir = ""
+
 # One [[tracks]] entry per row in the left pane, in order. Leaving every entry out
 # gives a single input track; an explicit empty list `tracks = []` gives none.
 

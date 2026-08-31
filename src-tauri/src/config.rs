@@ -31,6 +31,8 @@ pub struct AppConfig {
     pub session: SessionConfig,
     #[serde(default)]
     pub tone: ToneConfig,
+    #[serde(default)]
+    pub export: ExportConfig,
     /// Absent from the file means "the default single track"; an explicit empty
     /// `tracks = []` means no tracks, and is kept as such.
     #[serde(default = "default_tracks")]
@@ -42,6 +44,7 @@ impl Default for AppConfig {
         Self {
             session: SessionConfig::default(),
             tone: ToneConfig::default(),
+            export: ExportConfig::default(),
             tracks: default_tracks(),
         }
     }
@@ -73,6 +76,19 @@ impl Default for ToneConfig {
 
 fn default_tone_threshold() -> f32 {
     hacky_core::tone::DEFAULT_THRESHOLD
+}
+
+/// Where the last transcript saved out of the format viewer went.
+///
+/// Kept so the next save opens where the last one landed, rather than wherever the
+/// platform decides. Like [`ToneConfig`] this is not something the window can edit — it
+/// is written by the save itself — so [`save_preserving`] has to carry it across.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ExportConfig {
+    /// Absolute path, or empty when nothing has been saved yet. A folder that has since
+    /// been deleted or unplugged is treated as empty rather than being offered.
+    #[serde(default)]
+    pub last_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,18 +241,6 @@ pub fn load_config() -> Loaded {
     load_with_warning(Path::new(CONFIG_FILE))
 }
 
-/// Save the setup the window is holding, keeping every setting the window does not own.
-///
-/// The window sends the track rows and the session options, because those are what it
-/// can edit. It has no control for `[tone]`, so what arrives here has only the serde
-/// default in that field — writing it straight back turns the setting off in the file.
-/// That is not hypothetical: `saveConfig()` runs on every Record and on every track edit,
-/// so a setting only reachable by editing the file by hand was erased the first time
-/// anyone pressed Record, and the pass that reads it later then silently did nothing.
-///
-/// Anything the window cannot edit is therefore carried across from the file on disk. A
-/// control for one of these settings and a field on the window's payload have to arrive
-/// together; until then the file is the only place they live.
 /// Read the settings without repairing the file.
 ///
 /// [`load_with_warning`] moves a config it cannot parse aside and reports that to the
@@ -251,11 +255,57 @@ pub fn read_settings(path: &Path) -> AppConfig {
         .unwrap_or_default()
 }
 
+/// Save the setup the window is holding, keeping every setting the window does not own.
+///
+/// The window sends the track rows and the session options, because those are what it
+/// can edit. It has no control for `[tone]` or `[export]`, so what arrives here has only
+/// the serde default in those fields — writing them straight back turns the setting off
+/// in the file. That is not hypothetical: `saveConfig()` runs on every Record and on
+/// every track edit, so a setting only reachable by editing the file by hand was erased
+/// the first time anyone pressed Record, and the pass that reads it later then silently
+/// did nothing.
+///
+/// Anything the window cannot edit is therefore carried across from the file on disk. A
+/// control for one of these settings and a field on the window's payload have to arrive
+/// together; until then the file is the only place they live.
 pub fn save_preserving(path: &Path, config: AppConfig) -> std::io::Result<()> {
+    let on_disk = read_settings(path);
     let config = AppConfig {
-        tone: read_settings(path).tone,
+        tone: on_disk.tone,
+        export: on_disk.export,
         ..config
     };
+    save(path, &config)
+}
+
+/// Remember the folder a transcript was just saved into.
+///
+/// Read, change one field, write: the window never sends this setting, so there is
+/// nothing to merge it into. A config that does not parse is left alone — replacing a
+/// setup somebody typed with defaults, as a side effect of saving a file somewhere, is
+/// not a trade this is allowed to make, and there is no window here to say it happened.
+pub fn remember_save_dir(path: &Path, dir: &Path) -> std::io::Result<()> {
+    let mut config = match fs::read_to_string(path) {
+        Ok(text) => match toml::from_str::<AppConfig>(&text) {
+            Ok(config) => config,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "not remembering the save folder: the config does not parse"
+                );
+                return Ok(());
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AppConfig::default(),
+        Err(error) => return Err(error),
+    };
+
+    let dir = dir.to_string_lossy().to_string();
+    if config.export.last_dir == dir {
+        return Ok(());
+    }
+    config.export.last_dir = dir;
     save(path, &config)
 }
 
@@ -295,6 +345,9 @@ mod tests {
                 enabled: true,
                 threshold: 0.2,
             },
+            export: ExportConfig {
+                last_dir: "somewhere".to_string(),
+            },
             tracks: vec![
                 TrackConfig {
                     name: "Track A".to_string(),
@@ -333,6 +386,78 @@ mod tests {
         let reloaded = load(&path);
         assert!(reloaded.tone.enabled, "the window erased [tone]");
         assert_eq!(reloaded.tone.threshold, 0.05);
+    }
+
+    #[test]
+    fn saving_from_the_window_keeps_the_remembered_save_folder() {
+        // Same trap as [tone]: the window has no control for it, so its payload carries
+        // the default, and writing that back would forget the folder on the next Record.
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        save(&path, &sample()).unwrap();
+
+        let from_window = AppConfig {
+            export: ExportConfig::default(),
+            ..sample()
+        };
+        save_preserving(&path, from_window).unwrap();
+
+        assert_eq!(load(&path).export.last_dir, "somewhere");
+    }
+
+    #[test]
+    fn the_save_folder_is_remembered_and_replaced() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        save(&path, &sample()).unwrap();
+
+        remember_save_dir(&path, Path::new("first")).unwrap();
+        assert_eq!(load(&path).export.last_dir, "first");
+
+        remember_save_dir(&path, Path::new("second")).unwrap();
+        let reloaded = load(&path);
+        assert_eq!(reloaded.export.last_dir, "second");
+        // Everything else survives a write that only meant to change one field.
+        assert_eq!(reloaded.session.output_dir, "captures");
+        assert!(reloaded.tone.enabled);
+        assert_eq!(reloaded.tracks.len(), 2);
+    }
+
+    #[test]
+    fn remembering_the_save_folder_leaves_a_broken_config_alone() {
+        // A file that does not parse is somebody's setup with a typo in it. Saving a
+        // transcript must not quietly overwrite it with defaults.
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        let broken = "[session
+output_dir = ";
+        fs::write(&path, broken).unwrap();
+
+        remember_save_dir(&path, Path::new("anywhere")).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn remembering_the_save_folder_with_no_config_yet_writes_one() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        remember_save_dir(&path, Path::new("elsewhere")).unwrap();
+        assert_eq!(load(&path).export.last_dir, "elsewhere");
+    }
+
+    #[test]
+    fn a_config_written_before_the_save_folder_existed_still_loads() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        fs::write(
+            &path,
+            "[session]
+output_dir = \"captures\"
+",
+        )
+        .unwrap();
+        assert_eq!(load(&path).export.last_dir, "");
     }
 
     #[test]

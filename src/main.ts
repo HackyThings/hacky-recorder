@@ -193,6 +193,7 @@ const els = {
   formatTabs: Array.from(document.querySelectorAll<HTMLButtonElement>(".format-tab")),
   formatBody: document.getElementById("format-body") as HTMLElement,
   formatCopy: document.getElementById("format-copy") as HTMLButtonElement,
+  formatSave: document.getElementById("format-save") as HTMLButtonElement,
   formatClose: document.getElementById("format-close") as HTMLButtonElement,
   template: document.getElementById("track-template") as HTMLTemplateElement,
 };
@@ -543,9 +544,30 @@ async function writeClipboard(text: string): Promise<void> {
   }
 }
 
-const copiedTimers = new Map<HTMLButtonElement, number>();
+const flashTimers = new Map<HTMLButtonElement, { timer: number; label: string }>();
 
-/** Copy, and say so on the button itself, which is where the eye is, and only briefly. */
+/**
+ * Say what just happened on the button itself, which is where the eye is, and briefly.
+ *
+ * The label to go back to is whatever the button said before the first flash, so a
+ * second click while one is still showing cannot leave "Saved" there for good.
+ */
+function flash(button: HTMLButtonElement, message: string): void {
+  const previous = flashTimers.get(button);
+  const label = previous?.label ?? button.textContent ?? "";
+  if (previous !== undefined) {
+    window.clearTimeout(previous.timer);
+  }
+
+  button.textContent = message;
+  const timer = window.setTimeout(() => {
+    button.textContent = label;
+    flashTimers.delete(button);
+  }, COPIED_FEEDBACK_MS);
+  flashTimers.set(button, { timer, label });
+}
+
+/** Copy, and say so on the button. */
 async function copyWithFeedback(button: HTMLButtonElement, text: string): Promise<void> {
   try {
     await writeClipboard(text);
@@ -553,19 +575,7 @@ async function copyWithFeedback(button: HTMLButtonElement, text: string): Promis
     setStatus(`could not copy: ${error}`, true);
     return;
   }
-
-  button.textContent = "Copied";
-  const previous = copiedTimers.get(button);
-  if (previous !== undefined) {
-    window.clearTimeout(previous);
-  }
-  copiedTimers.set(
-    button,
-    window.setTimeout(() => {
-      button.textContent = "Copy";
-      copiedTimers.delete(button);
-    }, COPIED_FEEDBACK_MS),
-  );
+  flash(button, "Copied");
 }
 
 async function copyTranscript(): Promise<void> {
@@ -798,6 +808,33 @@ function openFormatDialog(): void {
 async function copyFormat(): Promise<void> {
   // From the rendered text, not the highlighted HTML.
   await copyWithFeedback(els.formatCopy, els.formatBody.textContent ?? "");
+}
+
+/**
+ * Write the format now shown to a file, wherever the user says.
+ *
+ * The native dialog opens where the last save landed. Nothing is sent from here but the
+ * lines and which format they are wanted in: the file is rendered and written by the
+ * same code that writes a session's own transcripts.
+ */
+async function saveFormat(): Promise<void> {
+  if (transcriptLines.length === 0) return;
+  els.formatSave.disabled = true;
+  try {
+    const path = await invoke<string | null>("save_transcript_as", {
+      lines: transcriptLines,
+      format: formatShown,
+      title: subject?.stem ?? "transcript",
+    });
+    // Null is the dialog being dismissed, which needs no comment.
+    if (path === null) return;
+    flash(els.formatSave, "Saved");
+    setStatus(`saved ${path}`);
+  } catch (error) {
+    setStatus(`could not save: ${error}`, true);
+  } finally {
+    els.formatSave.disabled = false;
+  }
 }
 
 /* Sessions ----------------------------------------------------------------------- */
@@ -1269,6 +1306,7 @@ async function main(): Promise<void> {
   els.viewAs.addEventListener("click", openFormatDialog);
   els.formatClose.addEventListener("click", () => els.formatDialog.close());
   els.formatCopy.addEventListener("click", copyFormat);
+  els.formatSave.addEventListener("click", () => void saveFormat());
   for (const tab of els.formatTabs) {
     tab.addEventListener("click", () => void showFormat(tab.dataset.format as Format));
   }

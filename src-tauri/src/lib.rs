@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
 use tauri::ipc::Channel;
+use tauri::{Manager, State};
+use tauri_plugin_dialog::DialogExt;
 
 use hacky_core::devices::{self, Endpoint};
 use hacky_core::live::LiveSegment;
@@ -1001,6 +1002,116 @@ fn render_transcript(
     format.render(&segments, &title).map_err(|e| e.to_string())
 }
 
+/// Write the transcript the window is showing to a file the user picks.
+///
+/// The body is rendered here rather than lifted out of the window, so what lands on disk
+/// is the same bytes the session's own files carry — the viewer holds highlighted HTML,
+/// which is a rendering of a rendering.
+///
+/// Returns the path written, or `None` when the dialog was dismissed. Cancelling is an
+/// answer, not a failure, and the window says nothing about it.
+///
+/// Declared `async` so the blocking dialog runs off the main thread. On the main thread
+/// it would be waiting on the event loop that has to pump it.
+#[tauri::command(async)]
+fn save_transcript_as(
+    app: tauri::AppHandle,
+    lines: Vec<TranscriptLine>,
+    format: String,
+    title: String,
+) -> Result<Option<String>, String> {
+    let parsed = TranscriptFormat::parse(&format)
+        .ok_or_else(|| format!("unknown transcript format {format:?}"))?;
+    let body = render_transcript(lines, format, title.clone())?;
+
+    let config_path = Path::new(config::CONFIG_FILE);
+    let settings = config::read_settings(config_path);
+    let mut chooser = app
+        .dialog()
+        .file()
+        .set_title("Save transcript")
+        .set_file_name(suggested_file_name(&title, parsed.extension()))
+        .add_filter(format_label(parsed), &[parsed.extension()]);
+    if let Some(dir) = start_directory(&settings) {
+        chooser = chooser.set_directory(dir);
+    }
+    // Owned by the window, so it cannot open behind the window that asked for it.
+    if let Some(window) = app.get_webview_window("main") {
+        chooser = chooser.set_parent(&window);
+    }
+
+    let Some(chosen) = chooser.blocking_save_file() else {
+        tracing::debug!("save dialog dismissed");
+        return Ok(None);
+    };
+    let path = chosen
+        .into_path()
+        .map_err(|error| format!("that is not a path this can write to: {error}"))?;
+
+    std::fs::write(&path, body)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+
+    // Remembering where it went is a convenience, so a config that will not take the
+    // setting loses the convenience and nothing else. The file is already written.
+    if let Some(dir) = path.parent()
+        && let Err(error) = config::remember_save_dir(config_path, dir)
+    {
+        tracing::warn!(%error, "could not remember the save folder");
+    }
+
+    tracing::info!(path = %path.display(), "transcript saved");
+    Ok(Some(path.display().to_string()))
+}
+
+/// Where the save dialog opens: where the last one landed, else the output folder.
+///
+/// A remembered folder that has been deleted or unplugged since is skipped rather than
+/// handed to the dialog, which would open somewhere arbitrary instead. Both are made
+/// absolute, because `output_dir` is normally relative to the working directory and a
+/// dialog has no reason to share it.
+fn start_directory(settings: &config::AppConfig) -> Option<PathBuf> {
+    let remembered = Path::new(&settings.export.last_dir);
+    let candidate = if !settings.export.last_dir.is_empty() && remembered.is_dir() {
+        remembered
+    } else {
+        Path::new(&settings.session.output_dir)
+    };
+    if !candidate.is_dir() {
+        return None;
+    }
+    std::path::absolute(candidate).ok()
+}
+
+/// The name the dialog opens with: the session's own stem, and the format's extension.
+///
+/// The stem is generated from a timestamp, so this is belt and braces — but a title can
+/// also arrive from a renamed session, and a file name is not a place to find out that
+/// something in it is a path separator.
+fn suggested_file_name(title: &str, extension: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = cleaned.trim().trim_matches('.').trim();
+    let stem = if stem.is_empty() { "transcript" } else { stem };
+    format!("{stem}.{extension}")
+}
+
+/// What the file type is called in the dialog's filter list.
+fn format_label(format: TranscriptFormat) -> &'static str {
+    match format {
+        TranscriptFormat::Markdown => "Markdown",
+        TranscriptFormat::Srt => "SubRip subtitles",
+        TranscriptFormat::Json => "JSON",
+    }
+}
+
 /// Every session in the output folder, newest first.
 ///
 /// A session is a manifest. It is written before any audio exists and never removed, so
@@ -1255,6 +1366,7 @@ pub fn run() {
             transcription_available,
             reset_transcript,
             render_transcript,
+            save_transcript_as,
             list_sessions,
             open_session,
             recover_session,
@@ -1346,5 +1458,87 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].event.is_none());
         assert_eq!(lines[0].text, "alpha");
+    }
+
+    #[test]
+    fn a_saved_file_is_named_after_the_session_and_the_format() {
+        assert_eq!(
+            suggested_file_name("session_2026-01-02_030405", "json"),
+            "session_2026-01-02_030405.json"
+        );
+        assert_eq!(suggested_file_name("notes", "md"), "notes.md");
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_file_name_is_made_into_one() {
+        // A renamed session reaches this as a title. A file name is not the place to
+        // find out that something in it is a path separator.
+        assert_eq!(suggested_file_name(r"a/b\c", "srt"), "a_b_c.srt");
+        assert_eq!(suggested_file_name("what? *", "md"), "what_ _.md");
+        assert_eq!(suggested_file_name("   ", "json"), "transcript.json");
+        assert_eq!(suggested_file_name("", "json"), "transcript.json");
+    }
+
+    /// A directory that exists, to point the dialog at.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hacky-recorder-save-test-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settings(last_dir: &str, output_dir: &str) -> config::AppConfig {
+        config::AppConfig {
+            session: config::SessionConfig {
+                output_dir: output_dir.to_string(),
+                live_transcript: true,
+            },
+            export: config::ExportConfig {
+                last_dir: last_dir.to_string(),
+            },
+            ..config::AppConfig::default()
+        }
+    }
+
+    #[test]
+    fn the_dialog_opens_where_the_last_save_landed() {
+        let remembered = scratch_dir("remembered");
+        let output = scratch_dir("output");
+        let chosen = start_directory(&settings(
+            &remembered.to_string_lossy(),
+            &output.to_string_lossy(),
+        ))
+        .expect("a folder that exists is offered");
+        assert_eq!(chosen, remembered);
+    }
+
+    #[test]
+    fn a_remembered_folder_that_is_gone_falls_back_to_the_output_folder() {
+        let output = scratch_dir("fallback");
+        let missing = output.join("deleted-since");
+        let chosen = start_directory(&settings(
+            &missing.to_string_lossy(),
+            &output.to_string_lossy(),
+        ))
+        .expect("the output folder is still there");
+        assert_eq!(chosen, output);
+    }
+
+    #[test]
+    fn nothing_is_offered_when_neither_folder_exists() {
+        let gone = scratch_dir("neither").join("not-here");
+        assert!(
+            start_directory(&settings(&gone.to_string_lossy(), &gone.to_string_lossy())).is_none()
+        );
+    }
+
+    #[test]
+    fn a_relative_output_folder_is_made_absolute_for_the_dialog() {
+        // output_dir is normally "recordings", relative to the working directory. A
+        // dialog has no reason to share that, and would open somewhere arbitrary.
+        let chosen = start_directory(&settings("", ".")).expect("the working directory exists");
+        assert!(chosen.is_absolute(), "the dialog was given {chosen:?}");
     }
 }
