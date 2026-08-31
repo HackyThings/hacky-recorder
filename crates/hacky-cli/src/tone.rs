@@ -2,8 +2,12 @@
 //!
 //! This exists to be diffed. Every threshold the recorder ships with was measured by the
 //! Python in `research/tone/`, and those numbers only transfer if this code agrees with
-//! that code window for window. Printing the same score dump the research scripts print
-//! keeps checking that one command apart, for as long as the feature lives.
+//! that code window for window. Printing a score per window keeps checking that cheap,
+//! for as long as the feature lives.
+//!
+//! The columns are not identical to `tag.py`'s: that script also writes a column per
+//! laugh class, which nothing here needs. Both carry `track,start,end,speech` and the
+//! score, so a comparison joins on the start time and compares that.
 //!
 //! Compiled only with the `tone` feature, since it pulls in a second inference stack.
 //! The stub at the bottom keeps the binary buildable without it.

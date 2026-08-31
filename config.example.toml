@@ -22,7 +22,7 @@ live_transcript = true
 [tone]
 # Listen to each finished track for laughter and write what was heard into the
 # transcript, beside the words. Needs a build with tone support and the tagging model
-# (.\scripts	one-model.ps1); off here so that neither missing piece turns into a
+# (.\scripts\tone-model.ps1); off here so that neither missing piece turns into a
 # feature that silently does nothing.
 enabled = false
 

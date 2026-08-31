@@ -51,7 +51,7 @@ pub const DEFAULT_REACTION_LOOKBACK_SECS: f64 = 3.0;
 /// The kinds of laughing the tagger can name.
 ///
 /// AudioSet has more laughter classes than these; the two infant ones are deliberately
-/// excluded, since this is about people talking to each other.
+/// excluded, because they fire on sounds no speech track is expected to carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaughClass {
@@ -257,6 +257,67 @@ mod tagger {
     /// take the whole list and pick out the ones that matter.
     const TOP_K: i32 = 527;
 
+    /// Check the label file before handing it to sherpa-onnx.
+    ///
+    /// This is not belt and braces. sherpa-onnx parses `class_labels_indices.csv` itself
+    /// and, on a line it cannot read or a class count that disagrees with the model, calls
+    /// `exit()` rather than returning an error — which would take the whole process down
+    /// while the batch pass is holding a transcript that has not been written yet. Every
+    /// caller here runs the tone pass after transcription and before the files are saved,
+    /// so that would cost minutes of decoding and produce nothing.
+    ///
+    /// A half-extracted archive leaves exactly this: a file of non-zero length whose last
+    /// row is cut in half. Checking it here turns that into an ordinary error, and the
+    /// transcript still gets written.
+    fn check_labels(path: &std::path::Path) -> Result<()> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| Error::Tone(format!("could not read {}: {error}", path.display())))?;
+        let complain = |what: String| {
+            Err(Error::Tone(format!(
+                "{} is not the expected label file ({what}). Download it again with \
+                 scripts\\tone-model.ps1",
+                path.display()
+            )))
+        };
+
+        let mut lines = text.lines();
+        match lines.next() {
+            Some(header) if header.starts_with("index,mid,") => {}
+            Some(other) => return complain(format!("unexpected header {other:?}")),
+            None => return complain("the file is empty".into()),
+        }
+
+        let mut count = 0usize;
+        for (row, line) in lines.enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            // Every row is `index,mid,"display name"`, and the index counts from zero.
+            let Some((index, rest)) = line.split_once(',') else {
+                return complain(format!("row {row} has no comma"));
+            };
+            if index.trim().parse::<usize>() != Ok(row) {
+                return complain(format!("row {row} starts with {index:?}"));
+            }
+            if !rest.contains('"') {
+                return complain(format!("row {row} has no quoted name: {line:?}"));
+            }
+            count += 1;
+        }
+
+        if count != TOP_K as usize {
+            return complain(format!("{count} classes, expected {TOP_K}"));
+        }
+        // The thresholds this crate ships were measured against these exact classes. A
+        // label file listing different ones is a different model wearing the same name.
+        for class in LaughClass::ALL {
+            if !text.contains(class.audioset_name()) {
+                return complain(format!("no {:?} class", class.audioset_name()));
+            }
+        }
+        Ok(())
+    }
+
     fn c_path(path: &std::path::Path) -> Result<CString> {
         CString::new(path.to_string_lossy().as_bytes()).map_err(|_| {
             Error::Tone(format!(
@@ -287,6 +348,8 @@ mod tagger {
                     )));
                 }
             }
+
+            check_labels(&labels)?;
 
             // Every CString must outlive the call below, which copies nothing.
             let model = c_path(&model)?;
@@ -417,8 +480,11 @@ mod tagger {
                 let mut class = LaughClass::default();
                 for index in 0..TOP_K as usize {
                     let event = *results.add(index);
+                    // Stop at a null rather than stepping over it. If the C side ever
+                    // returns fewer entries than asked for and terminates the array,
+                    // carrying on would read past the end of the allocation.
                     if event.is_null() {
-                        continue;
+                        break;
                     }
                     let name = CStr::from_ptr((*event).name).to_string_lossy();
                     let probability = (*event).prob;
@@ -585,12 +651,28 @@ mod tests {
     }
 
     #[test]
-    fn raising_the_threshold_can_only_lose_episodes() {
+    fn raising_the_threshold_can_only_lose_detected_time() {
+        // The count of episodes is NOT monotonic — see the test below — but the seconds
+        // they cover is: a window that fails a higher threshold failed a lower one too.
         let scores = windows(&[0.05, 0.2, 0.0, 0.6, 0.1, 0.0, 0.3]);
-        let low = episodes(&scores, 0.05).len();
-        let high = episodes(&scores, 0.5).len();
-        assert!(low >= high, "{low} episodes at 0.05, {high} at 0.5");
-        assert_eq!(high, 1);
+        let covered = |threshold| {
+            episodes(&scores, threshold)
+                .iter()
+                .map(|e| e.end_secs - e.start_secs)
+                .sum::<f64>()
+        };
+        let (low, high) = (covered(0.05), covered(0.5));
+        assert!(low >= high, "{low}s covered at 0.05, {high}s at 0.5");
+    }
+
+    #[test]
+    fn raising_the_threshold_can_split_one_episode_into_two() {
+        // Worth pinning because it is counter-intuitive: a dip between two louder windows
+        // is above a low threshold, joining them into one run, and below a high one,
+        // which cuts the run in half. So a stricter threshold can report MORE episodes.
+        let scores = windows(&[0.6, 0.1, 0.6]);
+        assert_eq!(episodes(&scores, 0.05).len(), 1, "the dip joins them");
+        assert_eq!(episodes(&scores, 0.5).len(), 2, "the dip splits them");
     }
 
     #[test]

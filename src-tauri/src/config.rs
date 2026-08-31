@@ -225,9 +225,44 @@ pub fn load_config() -> Loaded {
     load_with_warning(Path::new(CONFIG_FILE))
 }
 
+/// Save the setup the window is holding, keeping every setting the window does not own.
+///
+/// The window sends the track rows and the session options, because those are what it
+/// can edit. It has no control for `[tone]`, so what arrives here has only the serde
+/// default in that field — writing it straight back turns the setting off in the file.
+/// That is not hypothetical: `saveConfig()` runs on every Record and on every track edit,
+/// so a setting only reachable by editing the file by hand was erased the first time
+/// anyone pressed Record, and the pass that reads it later then silently did nothing.
+///
+/// Anything the window cannot edit is therefore carried across from the file on disk. A
+/// control for one of these settings and a field on the window's payload have to arrive
+/// together; until then the file is the only place they live.
+/// Read the settings without repairing the file.
+///
+/// [`load_with_warning`] moves a config it cannot parse aside and reports that to the
+/// window, which is the right thing at startup where someone is there to be told. Code
+/// that only wants to look at one setting must not go through it: it would move the
+/// user's setup out from under them as a side effect of a read, somewhere with no way to
+/// say so. Anything unreadable here simply reads as the defaults.
+pub fn read_settings(path: &Path) -> AppConfig {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_preserving(path: &Path, config: AppConfig) -> std::io::Result<()> {
+    let config = AppConfig {
+        tone: read_settings(path).tone,
+        ..config
+    };
+    save(path, &config)
+}
+
 #[tauri::command]
 pub fn save_config(config: AppConfig) -> Result<(), String> {
-    save(Path::new(CONFIG_FILE), &config).map_err(|e| format!("could not save {CONFIG_FILE}: {e}"))
+    save_preserving(Path::new(CONFIG_FILE), config)
+        .map_err(|e| format!("could not save {CONFIG_FILE}: {e}"))
 }
 
 #[cfg(test)]
@@ -273,6 +308,59 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn saving_from_the_window_keeps_a_setting_the_window_cannot_edit() {
+        // The window has no control for [tone], so its payload always carries the serde
+        // default. Writing that straight back turned the setting off on the first Record.
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        let mut on_disk = sample();
+        on_disk.tone = ToneConfig {
+            enabled: true,
+            threshold: 0.05,
+        };
+        save(&path, &on_disk).unwrap();
+
+        // What the window sends: its own fields, and tone left at the default.
+        let from_window = AppConfig {
+            tone: ToneConfig::default(),
+            ..sample()
+        };
+        save_preserving(&path, from_window).unwrap();
+
+        let reloaded = load(&path);
+        assert!(reloaded.tone.enabled, "the window erased [tone]");
+        assert_eq!(reloaded.tone.threshold, 0.05);
+    }
+
+    #[test]
+    fn saving_still_records_what_the_window_does_own() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        save(&path, &sample()).unwrap();
+
+        let edited = AppConfig {
+            session: SessionConfig {
+                output_dir: "elsewhere".to_string(),
+                live_transcript: true,
+            },
+            ..sample()
+        };
+        save_preserving(&path, edited).unwrap();
+
+        let reloaded = load(&path);
+        assert_eq!(reloaded.session.output_dir, "elsewhere");
+        assert!(reloaded.session.live_transcript);
+    }
+
+    #[test]
+    fn saving_into_a_directory_with_no_config_yet_works() {
+        let dir = scratch();
+        let path = dir.join(CONFIG_FILE);
+        save_preserving(&path, sample()).unwrap();
+        assert_eq!(load(&path).session.output_dir, "captures");
     }
 
     #[test]

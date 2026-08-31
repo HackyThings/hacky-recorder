@@ -75,6 +75,11 @@ pub struct TranscriptLine {
     /// The event's score, from 0 to 1. Only meaningful beside `event`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak: Option<f32>,
+    /// Which laugh class scored highest. Carried so that rendering what the window holds
+    /// reports the class the pass actually found instead of flattening every event to the
+    /// default one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<hacky_core::tone::LaughClass>,
 }
 
 fn one() -> f64 {
@@ -101,6 +106,7 @@ impl TranscriptLine {
                     words: Vec::new(),
                     event: Some(event.event),
                     peak: Some(event.peak),
+                    class: Some(event.class),
                 },
             })
             .collect()
@@ -118,6 +124,7 @@ impl TranscriptLine {
             words: Vec::new(),
             event: None,
             peak: None,
+            class: None,
         }
     }
 
@@ -133,6 +140,7 @@ impl TranscriptLine {
             words: segment.words,
             event: None,
             peak: None,
+            class: None,
         }
     }
 
@@ -151,7 +159,7 @@ impl TranscriptLine {
                     start_secs: line.start_secs,
                     end_secs: line.end_secs,
                     peak: peak.unwrap_or_default(),
-                    class: Default::default(),
+                    class: line.class.unwrap_or_default(),
                 }),
                 _ => Entry::Speech {
                     segment: line.into_labeled(),
@@ -755,15 +763,21 @@ fn load_track(track: &SubjectTrack) -> Result<Vec<f32>, String> {
 /// missing model or a tagger error is logged and the pass is skipped.
 #[cfg(feature = "transcribe")]
 #[cfg_attr(not(feature = "tone"), allow(unused_variables))]
-fn tone_pass(audio: &[hacky_core::TrackAudio<'_>]) -> Option<Vec<hacky_core::merge::LaughEvent>> {
+fn tone_pass(
+    audio: &[hacky_core::TrackAudio<'_>],
+) -> Option<(Vec<hacky_core::merge::LaughEvent>, f32)> {
     #[cfg(not(feature = "tone"))]
     {
         None
     }
     #[cfg(feature = "tone")]
     {
-        let settings = config::load_config().config.tone;
+        let settings = config::read_settings(std::path::Path::new(config::CONFIG_FILE)).tone;
         if !settings.enabled {
+            // Logged rather than passed over in silence: a transcript with no events and
+            // one written by a pass that never ran look identical from the outside, and
+            // this is the only record of which happened.
+            tracing::info!("tone pass not enabled in config.toml; no laughter detection");
             return None;
         }
         let options = hacky_core::tone::ToneOptions {
@@ -771,7 +785,9 @@ fn tone_pass(audio: &[hacky_core::TrackAudio<'_>]) -> Option<Vec<hacky_core::mer
             ..hacky_core::tone::ToneOptions::default()
         };
         match hacky_core::tone::tag_tracks(audio, options) {
-            Ok(events) => Some(events),
+            // The threshold travels with the events: the legend has to describe the pass
+            // that actually ran, not the default it might not have used.
+            Ok(events) => Some((events, settings.threshold)),
             Err(error) => {
                 tracing::warn!(%error, "tone pass skipped; transcript written without events");
                 None
@@ -923,11 +939,11 @@ fn run_batch_pass(
     let merged = merge::merge(&transcripts);
     let joined = merge::coalesce(&merged, merge::pause_break_gap());
     let legend = events
-        .is_some()
-        .then(|| Legend::for_threshold(hacky_core::tone::DEFAULT_THRESHOLD));
+        .as_ref()
+        .map(|(_, threshold)| Legend::for_threshold(*threshold));
     let entries = merge::with_events(
         joined.clone(),
-        events.unwrap_or_default(),
+        events.map(|(events, _)| events).unwrap_or_default(),
         hacky_core::tone::DEFAULT_REACTION_LOOKBACK_SECS,
     );
     write_transcript_files(subject, &entries, legend.as_ref(), &formats)?;
@@ -961,7 +977,14 @@ fn render_transcript(
     // none, this is the transcript it always was.
     if lines.iter().any(|line| line.event.is_some()) {
         let entries = TranscriptLine::into_entries(lines);
-        let legend = Legend::for_threshold(hacky_core::tone::DEFAULT_THRESHOLD);
+        // The window does not carry the threshold its events were found at, so the
+        // configured one is the closest thing to the truth available here. It is the same
+        // value the pass read, unless it was edited in between.
+        let legend = Legend::for_threshold(
+            config::read_settings(std::path::Path::new(config::CONFIG_FILE))
+                .tone
+                .threshold,
+        );
         return format
             .render_entries(&entries, &title, &legend)
             .map_err(|e| e.to_string());
@@ -1262,7 +1285,9 @@ mod tests {
             start_secs: start,
             end_secs: end,
             peak: 0.8,
-            class: Default::default(),
+            // Deliberately not the default, so a round trip that quietly resets the class
+            // fails instead of passing.
+            class: hacky_core::tone::LaughClass::BellyLaugh,
         }
     }
 
@@ -1296,7 +1321,15 @@ mod tests {
 
         assert!(matches!(back[0], Entry::Speech { .. }));
         match &back[1] {
-            Entry::Event(event) => assert_eq!(event.speaker, "Track B"),
+            Entry::Event(event) => {
+                assert_eq!(event.speaker, "Track B");
+                assert_eq!(event.peak, 0.8, "the score survives");
+                assert_eq!(
+                    event.class,
+                    hacky_core::tone::LaughClass::BellyLaugh,
+                    "the class survives; it used to be reset to the default"
+                );
+            }
             Entry::Speech { .. } => panic!("an event came back as speech"),
         }
     }

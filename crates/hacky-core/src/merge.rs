@@ -485,26 +485,46 @@ pub struct Legend {
 }
 
 impl Legend {
-    /// The wording shipped with a transcript whose events came from the default
-    /// threshold. The measured figures are from `research/tone/README.md`.
+    /// The wording shipped with a transcript, for the threshold the pass actually ran at.
+    ///
+    /// The measured figures in `research/tone/README.md` were measured at
+    /// [`crate::tone::DEFAULT_THRESHOLD`] and describe that threshold alone. Quoting them
+    /// beside a different one would be the legend doing the exact thing it exists to
+    /// prevent, so a run at any other threshold says so instead of borrowing the numbers.
     pub fn for_threshold(threshold: f32) -> Self {
+        let measured = if threshold == crate::tone::DEFAULT_THRESHOLD {
+            "Measured against a public annotated corpus: about 0.99 precision, about 0.86 recall \
+             on laughs of three seconds or longer, and much lower on shorter ones — quiet \
+             chuckles and breath-laughs are missed entirely. Absence of an event is therefore \
+             weak evidence."
+                .to_string()
+        } else {
+            format!(
+                "This threshold was set by hand and has not been measured. At the default of \
+                 {default}, the same detector scored about 0.99 precision and about 0.86 recall \
+                 on laughs of three seconds or longer against a public annotated corpus; a lower \
+                 threshold finds more short laughs and more sounds that were not laughter, a \
+                 higher one finds fewer of both. Neither figure describes the events in this \
+                 file. Absence of an event is weak evidence either way.",
+                default = crate::tone::DEFAULT_THRESHOLD,
+            )
+        };
         Self {
             laughter: format!(
                 "Laugh events come from an audio tagger (zipformer-small, {window} s windows, \
                  threshold {threshold}) run over each track separately, so the track label on an \
-                 event says where it was captured, not who it sounded like. Measured against a \
-                 public annotated corpus: about 0.99 precision, about 0.86 recall on laughs of \
-                 three seconds or longer, and much lower on shorter ones — quiet chuckles and \
-                 breath-laughs are missed entirely. Absence of an event is therefore weak \
-                 evidence. Published work puts laughter that follows humour at under a fifth of \
-                 all laughter, so an event is acoustic evidence, not a verdict about what was \
-                 said.",
+                 event says where it was captured, not who it sounded like. {measured} \
+                 Published work puts laughter that follows humour at under a fifth of all \
+                 laughter, so an event is acoustic evidence, not a verdict about what was said.",
                 window = crate::tone::WINDOW_SECS,
             ),
             reactions: format!(
-                "A laugh on another track that began within {lookback} s of a line ending is \
-                 listed under that line, by clock alone. Nothing checks whether it had anything \
-                 to do with the line; that is the reader's call.",
+                "A laugh on another track is listed under the line it most plausibly followed: \
+                 the last line to end that was already under way when the laugh began and had \
+                 not finished more than {lookback} s before it, so laughter over the end of a \
+                 line counts. Each laugh is listed under at most one line. This is clock \
+                 arithmetic and nothing else — whether the laugh had anything to do with the \
+                 line is the reader's call.",
                 lookback = crate::tone::DEFAULT_REACTION_LOOKBACK_SECS,
             ),
         }
@@ -542,21 +562,53 @@ pub fn parse_transcript(json: &str) -> serde_json::Result<(Option<Legend>, Vec<E
     })
 }
 
+/// How much of a head start a line may have on the laugh and still be the line it answers.
+///
+/// A laugh that begins a fraction before the line it responds to is a timing artefact, not
+/// a reply to something not yet said. Matches the slack in `research/tone/report.py`.
+const REACTION_SLACK_SECS: f64 = 0.5;
+
 /// Interleave speech and laugh events onto one ordered list.
 ///
 /// Every event appears in the stream in its own right. Two conveniences are layered on
 /// top for a reader working line by line: laughter that overlapped a line on the *same*
-/// track is noted on that line, and laughter on *other* tracks shortly after a line
-/// ended is copied under it. Both are mechanical — overlap and elapsed time — and the
+/// track is noted on that line, and laughter on *another* track is copied under the line
+/// it most plausibly followed. Both are mechanical — overlap and elapsed time — and the
 /// legend says so.
+///
+/// The reaction rule is the one from `research/tone/report.py`, and the part worth
+/// stating is that a laugh which *overlaps* the end of a line still counts. Requiring the
+/// line to have finished first drops the most ordinary case there is: laughing over the
+/// last few words of what someone said. Each laugh is attached to at most one line — the
+/// latest-ending one that qualifies — so a single laugh cannot appear under several.
 pub fn with_events(
     segments: Vec<LabeledSegment>,
     events: Vec<LaughEvent>,
     lookback_secs: f64,
 ) -> Vec<Entry> {
+    // For each event, the line it is a reaction to: on another track, already under way
+    // when the laugh began, and not finished more than `lookback_secs` before it. Of
+    // those, the one that ended last.
+    let reacted_to: Vec<Option<usize>> = events
+        .iter()
+        .map(|event| {
+            segments
+                .iter()
+                .enumerate()
+                .filter(|(_, segment)| {
+                    segment.speaker != event.speaker
+                        && segment.end_secs >= event.start_secs - lookback_secs
+                        && segment.start_secs <= event.start_secs + REACTION_SLACK_SECS
+                })
+                .max_by(|(_, a), (_, b)| a.end_secs.total_cmp(&b.end_secs))
+                .map(|(index, _)| index)
+        })
+        .collect();
+
     let mut entries: Vec<Entry> = segments
         .into_iter()
-        .map(|segment| {
+        .enumerate()
+        .map(|(index, segment)| {
             // Laughing on this track while this line was being said.
             let overlap = events
                 .iter()
@@ -572,15 +624,12 @@ pub fn with_events(
                     peak: event.peak,
                 });
 
-            // Laughing on another track, just after this line ended.
+            // Laughing on another track that this line is the best candidate for.
             let reactions: Vec<LaughEvent> = events
                 .iter()
-                .filter(|event| {
-                    event.speaker != segment.speaker
-                        && event.start_secs >= segment.end_secs
-                        && event.start_secs - segment.end_secs <= lookback_secs
-                })
-                .cloned()
+                .zip(&reacted_to)
+                .filter(|(_, target)| **target == Some(index))
+                .map(|(event, _)| event.clone())
                 .collect();
 
             Entry::Speech {
@@ -1367,6 +1416,64 @@ mod tests {
         };
         assert_eq!(reactions.len(), 1);
         assert_eq!(reactions[0].speaker, "Track B");
+    }
+
+    #[test]
+    fn a_laugh_over_the_end_of_a_line_is_still_a_reaction_to_it() {
+        // The ordinary case: laughing before the other track has quite finished. An
+        // earlier rule required the line to have ended first and dropped all of these.
+        let entries = with_events(
+            vec![labeled("Track A", 0.0, 5.0, "alpha")],
+            vec![laugh("Track B", 4.0, 6.0, 0.6)],
+            3.0,
+        );
+        let Entry::Speech { reactions, .. } = &entries[0] else {
+            panic!("expected speech first");
+        };
+        assert_eq!(reactions.len(), 1, "laughter over the end of a line counts");
+    }
+
+    #[test]
+    fn a_laugh_before_a_line_has_begun_is_not_a_reaction_to_it() {
+        let entries = with_events(
+            vec![labeled("Track A", 10.0, 12.0, "alpha")],
+            vec![laugh("Track B", 1.0, 2.0, 0.6)],
+            3.0,
+        );
+        // The laugh comes first in time, so the line is not the first entry.
+        let reactions = entries
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Speech { reactions, .. } => Some(reactions),
+                Entry::Event(_) => None,
+            })
+            .expect("a speech entry");
+        assert!(
+            reactions.is_empty(),
+            "a laugh cannot answer what was not said yet"
+        );
+    }
+
+    #[test]
+    fn a_laugh_is_listed_under_only_one_line() {
+        // Two lines on the other track both qualify; the later-ending one wins, and the
+        // laugh must not be duplicated under both.
+        let entries = with_events(
+            vec![
+                labeled("Track A", 0.0, 4.0, "alpha"),
+                labeled("Track A", 4.0, 6.0, "bravo"),
+            ],
+            vec![laugh("Track B", 6.5, 7.0, 0.6)],
+            3.0,
+        );
+        let counts: Vec<usize> = entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Speech { reactions, .. } => Some(reactions.len()),
+                Entry::Event(_) => None,
+            })
+            .collect();
+        assert_eq!(counts, vec![0, 1], "only the line that ended last gets it");
     }
 
     #[test]

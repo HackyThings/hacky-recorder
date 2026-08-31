@@ -252,6 +252,7 @@ difference.
 | `monitor.rs` | any | live waveform buckets for the UI |
 | `writer.rs` | any | WAV output |
 | `transcribe.rs` | any | whisper.cpp, behind a feature |
+| `tone.rs` | any | laughter events from an audio tagger, the tagger behind a feature |
 | `capture.rs` | Windows | one WASAPI thread per track |
 | `devices.rs` | Windows | endpoint enumeration |
 | `session.rs` | Windows | N tracks as one recording |

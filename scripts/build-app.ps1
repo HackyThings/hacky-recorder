@@ -55,7 +55,7 @@ try {
         # The installers are built from a static resource list, and sherpa-onnx's DLLs
         # arrive in whichever target directory this build used. Nothing copies them in,
         # so an installed copy would start and then fail the moment the tone pass ran.
-        Write-Warning "-Bundle does not package the tone DLLs; the installed app will have no tone support. Run the exe from the build directory instead."
+        Write-Warning "-Bundle does not package the tone DLLs. The installers it produces will build, but the installed app exits on launch (0xc0000135) because sherpa-onnx-c-api.dll and onnxruntime.dll are missing. Install without -Tone, or run the exe from the build directory."
     }
 
     # node_modules is gitignored, so a fresh clone has none. Without this, `npx tauri`

@@ -79,6 +79,8 @@ interface TranscriptLine {
   event?: "laughter";
   /** The event's score, 0 to 1. Only meaningful beside `event`. */
   peak?: number;
+  /** Which laugh class scored highest. Carried so exports keep it. */
+  class?: string;
 }
 
 interface Poll {
@@ -497,7 +499,16 @@ function groupBlocks(lines: TranscriptLine[]): TranscriptLine[] {
  */
 function transcriptText(): string {
   return groupBlocks(transcriptLines)
-    .map((block) => `${block.track} [${formatTime(block.start_secs)}]\n${block.text}`)
+    .map((block) => {
+      // Something heard rather than said. Given the same "Speaker [time]\ntext" shape as
+      // a line, it would read — to a person or to whatever is handed this next — as if
+      // the track had said the word "laughs". Parentheses make it an aside instead.
+      if (block.event !== undefined) {
+        const score = block.peak === undefined ? "" : `, ${block.peak.toFixed(2)}`;
+        return `(${block.track} laughs${score}) [${formatTime(block.start_secs)}]`;
+      }
+      return `${block.track} [${formatTime(block.start_secs)}]\n${block.text}`;
+    })
     .join("\n\n");
 }
 

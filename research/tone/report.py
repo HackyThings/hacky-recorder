@@ -83,7 +83,13 @@ def load_transcript(stem):
     jp, mp = stem + ".json", stem + ".md"
     if os.path.exists(jp):
         with open(jp, encoding="utf-8") as f:
-            segs = json.load(f)
+            doc = json.load(f)
+        # A recorder build with the tone pass writes an object with a legend and a
+        # \"segments\" list; every older build wrote the bare list. Entries that carry an
+        # \"event\" rather than \"text\" are things heard, not said, and are not transcript
+        # lines for these scripts.
+        segs = doc["segments"] if isinstance(doc, dict) else doc
+        segs = [s for s in segs if "text" in s]
         return [
             {"speaker": s["speaker"], "start": float(s["start_secs"]), "end": float(s["end_secs"]), "text": s["text"].strip()}
             for s in segs
@@ -102,6 +108,11 @@ def load_transcript(stem):
                 h, mi, s = m.group(2), m.group(3), m.group(4)
                 t = (int(h) * 3600 + int(mi) * 60 + int(s)) if s is not None else (int(h) * 60 + int(mi))
                 cur = {"speaker": m.group(1), "start": float(t), "end": None, "text": ""}
+            # \"*Track A laughs [00:00:13] (0.73)*\" is an event the tone pass wrote,
+            # not a line anyone said. Without this it would be appended to whichever
+            # speaker came before it.
+            elif line.strip().startswith("*") and line.strip().endswith("*") and not line.strip().startswith("**"):
+                continue
             elif cur is not None and line.strip():
                 cur["text"] = (cur["text"] + " " + line.strip()).strip()
     if cur:
