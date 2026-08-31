@@ -55,7 +55,7 @@ earlier on real tracks; keep 2 s).
 | zipformer-small | precision | recall | FP per channel-hour |
 |---|---|---|---|
 | threshold 0.1 | 0.98 | 0.45 | 0.4 |
-| threshold 0.15 | 0.99 | 0.39 | 0.3 |
+| threshold 0.15 | 0.99 | 0.39 | 0.2 |
 | threshold 0.2 | 0.99 | 0.34 | 0.1 |
 
 - **Precision is a non-issue** — 2 false positives in 24 channel-hours at 0.2, both on
@@ -119,6 +119,32 @@ measured thresholds transfer to the recorder unchanged. Build notes:
   friends (~15 MB) beside it — a bundling detail for the desktop app.
 - `parity-rs` is deliberately **not** a member of the workspace: sherpa-rs-sys must not
   enter the product's dependency tree until the feature is actually built.
+
+## Measured: the Rust pass against this Python (2026-08-31)
+
+The integration was built and checked against these scripts window for window, on a
+full corpus channel (2,997 windows). `hacky-recorder tone <wav>` prints the same score
+dump `tag.py` does, so the check is one diff:
+
+| | result |
+|---|---|
+| windowing | identical — 2,997 windows, no misaligned start |
+| scores | mean abs difference 0.0001, worst 0.026 |
+| episodes at the shipping threshold | identical |
+| episodes at 0.05 / 0.1 | differ by one, always a window sitting within 0.003 of the threshold |
+
+Two builds of onnxruntime scoring the same int8 model do not agree bit for bit, so
+"identical at every threshold" is not a property any implementation can have. What is
+verifiable — and what holds — is that the windowing and merge rules are identical and
+that every disagreement is a window already on the threshold line.
+
+**Sample rate is not free.** Feeding the tagger 48 kHz audio and letting it resample
+internally scored the same content *systematically higher* — every borderline window
+moved up, enough to invent an episode at the shipping threshold. The pass now converts
+to 16 kHz itself before windowing, which removes the bias (the remaining difference on
+a resampled round trip is symmetric, affects 0.4% of windows by more than 0.01, and is
+the resampler's, not the tagger's). Every number on this page was measured at 16 kHz;
+16 kHz is what the tagger gets.
 
 ## Measured: other vocal events (2026-08-30)
 

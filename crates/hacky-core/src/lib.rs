@@ -15,6 +15,7 @@ pub mod monitor;
 pub mod resample;
 pub mod stream;
 pub mod timeline;
+pub mod tone;
 pub mod writer;
 
 #[cfg(windows)]

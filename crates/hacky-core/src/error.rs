@@ -31,6 +31,11 @@ pub enum Error {
     #[error("transcription failed: {0}")]
     Transcribe(String),
 
+    /// The tone pass failed. Never fatal to a recording: the transcript is written
+    /// without events and the failure is reported alongside it.
+    #[error("tone pass failed: {0}")]
+    Tone(String),
+
     /// A pass stopped because it was asked to, not because anything went wrong.
     #[error("cancelled")]
     Cancelled,

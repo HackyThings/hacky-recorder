@@ -21,6 +21,9 @@ hound = "3.5"
 rubato = "0.16"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Raw bindings, not the sherpa-rs safe wrapper: the wrapper drops the probabilities that
+# make a threshold possible, and never frees the result array.
+sherpa-rs-sys = "0.6.8"
 thiserror = "2.0"
 toml = "1"
 tracing = "0.1"

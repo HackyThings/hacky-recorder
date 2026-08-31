@@ -3,6 +3,7 @@
 //! Useful on its own, and useful as a way to exercise the core without the desktop UI in
 //! the way.
 
+mod tone;
 mod transcription;
 
 use std::io::{Read, Write};
@@ -58,6 +59,34 @@ enum Command {
     Recover(RecoverArgs),
     /// Transcribe WAV files that already exist, one track per file.
     Transcribe(TranscribeArgs),
+    /// Score WAV files for laughter, one track per file, and print what was heard.
+    Tone(ToneArgs),
+}
+
+#[derive(Args)]
+struct ToneArgs {
+    /// One WAV file per track. Each is read at its own sample rate.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+
+    /// Track names, in the same order as the files. Defaults to each file's name.
+    #[arg(long, value_delimiter = ',')]
+    names: Vec<String>,
+
+    /// Directory holding model.int8.onnx and class_labels_indices.csv.
+    #[arg(
+        long,
+        default_value = "models/sherpa-onnx-zipformer-small-audio-tagging-2024-04-15"
+    )]
+    model: PathBuf,
+
+    /// Score at or above which a window counts as laughing.
+    #[arg(long, default_value_t = hacky_core::tone::DEFAULT_THRESHOLD)]
+    threshold: f32,
+
+    /// Print merged episodes rather than every window's score.
+    #[arg(long)]
+    episodes: bool,
 }
 
 #[derive(Args)]
@@ -196,6 +225,13 @@ fn main() -> Result<()> {
         Command::Record(args) => record(args),
         Command::Recover(args) => recover(args),
         Command::Transcribe(args) => transcribe(args),
+        Command::Tone(args) => tone::run(tone::Request {
+            files: args.files,
+            names: args.names,
+            model_dir: args.model,
+            threshold: args.threshold,
+            episodes: args.episodes,
+        }),
     }
 }
 

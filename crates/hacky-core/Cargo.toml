@@ -12,6 +12,10 @@ default = []
 # Local speech-to-text via whisper.cpp. Off by default so CI and contributors
 # without a GPU SDK installed can still build and test the capture side.
 transcribe = ["dep:whisper-rs"]
+# Laughter events via a sherpa-onnx audio tagger. Separate from `transcribe` because it
+# is a second inference stack with its own model and its own prerequisites, and because
+# the episode logic it feeds is worth testing without either of them.
+tone = ["dep:sherpa-rs-sys"]
 # GPU backends. Vulkan uses the installed graphics driver; CUDA needs the toolkit.
 vulkan = ["whisper-rs?/vulkan"]
 cuda = ["whisper-rs?/cuda"]
@@ -26,6 +30,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
+sherpa-rs-sys = { workspace = true, optional = true }
 whisper-rs = { workspace = true, optional = true }
 
 # Capture is Windows-only. The timeline and merge logic deliberately are not,
