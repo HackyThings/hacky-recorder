@@ -104,6 +104,12 @@ Under the track rows, **Sessions** lists every past session in the output folder
 one to open its transcript; a session that was interrupted shows **Recover**, which
 rebuilds its WAVs, and a session with audio but no transcript just needs Re-transcribe.
 
+Right-click a session for **Rename** and **Delete**. A name replaces the start time on
+the row, becomes the transcript's title, and is the file name **Save…** suggests. Delete
+moves the session's files into `archive/` under the output folder rather than removing
+them; **Archive…** lists what is there, with **Unarchive** to put a session back and
+**Delete permanently** to remove its files from disk.
+
 Or the command line:
 
 ```bash

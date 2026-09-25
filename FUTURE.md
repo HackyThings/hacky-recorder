@@ -165,6 +165,56 @@ validated there, low-bitrate speech codecs cost nothing, and score parity throug
 `sherpa-rs-sys` answers the build question — the thresholds transfer to a Rust
 integration unchanged. Stage 2 is approved for laughter only.
 
+## More than one speaker on a track
+
+**What.** A track is an endpoint, so everything on it carries one label. When several
+speakers share an endpoint — a microphone with a room in front of it, or an output
+endpoint several remote speakers are rendered to — that one label covers all of them.
+Splitting them into `Voice 1` / `Voice 2` beside the captured label would recover which voice
+said what within such a track.
+
+**Why it waited.** It is the one thing this recorder deliberately does not do. Every
+label it writes is known from where the audio was captured; splitting a track is
+inference, and an inferred label written into a field that means "captured here" would
+quietly spend the guarantee the whole design exists to keep.
+
+**What it would take.** Nothing new in the build: `sherpa-rs-sys` already carries the
+offline diarization API, and it needs the DLLs the tone pass already ships. A
+segmentation model and a speaker embedding model (about 100 MB together, MIT and
+CC-BY-4.0), a pass after the batch pass like the tone one, and a second field beside
+`speaker` — never overwriting it — with a legend carrying its measured error rate.
+
+**What it would not do.** Name anyone. Clustering yields anonymous indices that are not
+stable between recordings; a name needs either a stored voice sample or the words
+themselves, where speakers introduce each other.
+
+**Open.** Recognition against a stored sample rather than clustering: the recorder
+usually has a clean single-speaker track available as a sample, which no general-purpose
+diarizer does. What such a system should do about a speaker it has never been given a
+sample for is the question that decides whether it can label anyone honestly.
+
+**Status (2026-08-31).** Measured against a public annotated corpus — `research/diarization/`
+holds the scripts and the numbers. Clustering a track into anonymous voices is **declined**:
+two speakers ranged from 2.0% to 29.5% confusion across three recordings with identical
+settings, three or more never worked, the number of speakers has to be supplied and cannot
+be inferred (56 voices found where there were 2), and nothing in the output distinguishes a
+good result from a bad one. The embeddings themselves are not the problem — the same
+speakers separate by a margin of about +0.58 even in the recording clustering failed on —
+so recognition against a stored sample is the open direction, and the only one approved for
+another spike.
+
+**Status (2026-09-01).** The sample cannot come from a clean track: the clean track is the
+microphone, whose speaker is already labelled by capture. It has to be marked by hand inside
+a recording — read the transcript, mark a stretch, name the voice — and the pass labels what
+it can of the rest. Measured that way against the same corpus, the length of a segment is
+what decides whether it can be labelled: over five seconds, about four in five are labelled
+right with wrong names held near 1.5% and about 3% of an unmarked speaker's turns given a
+name; under two seconds, none can be, at any threshold. Ten seconds of marks per voice is
+nearly as good as a minute; marks from another day's recording match worse than marks from
+the same one, badly so when the microphone changed. A pass built on this labels long
+segments, leaves short ones alone, writes into a field of its own beside the captured label,
+and quotes those rates in its legend. The measurement is in `research/diarization/`.
+
 ## An initial-prompt vocabulary
 
 **What.** A text field for names, companies, products and jargon, fed to the decoder as

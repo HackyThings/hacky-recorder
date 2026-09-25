@@ -153,16 +153,37 @@ the timeline exists to keep.
 ## Session files
 
 Every session leaves a manifest, `<stem>.session.json`, written before any audio exists
-and never removed. It is the index: it carries the track names, the devices that were
-opened, their native rates, and the raw file names. Beside it are `<stem>_<track>.wav`
-per track once the session has stopped cleanly, `<stem>.md`, and `<stem>.json`, which
-the desktop app always writes because the session list opens it. A leftover `.f32` raw
-stream means the session did not stop cleanly and `recover` is needed — or `--keep-raw`
-was passed, which looks the same from the outside.
+and never removed except by deleting the session from the archive. It is the index: it
+carries the track names, the devices that were opened, their native rates, and the raw
+file names. Beside it are `<stem>_<track>.wav` per track once the session has stopped
+cleanly, `<stem>.md`, and `<stem>.json`, which the desktop app always writes because the
+session list opens it. A leftover `.f32` raw stream means the session did not stop cleanly
+and `recover` is needed — or `--keep-raw` was passed, which looks the same from the outside.
+
+A session is that flat set of siblings, nothing more: a file belongs to a stem when its
+name starts with the stem and the next character is `.` or `_`. That boundary is what
+keeps one stem from sweeping up another that merely begins the same way, and it is what
+the desktop app moves or deletes when it moves or deletes a session.
 
 Renaming a speaker rewrites the transcript files from the JSON and updates the name in
 the manifest. The audio files keep their names: the raw file name in the manifest is what
 recovery keys on, and a player may have the WAV open.
+
+Renaming a session writes an optional `name` into the manifest and nothing else. It lives
+there rather than in the app's config because it has to travel with the files. A transcript
+already on disk keeps its old heading until the next batch pass rewrites it; the format
+viewer, Save… and every file written from then on use the name. Manifests written before
+the field existed have no `name` and load unchanged.
+
+Deleting a session from the desktop app moves its file set into `archive/` under the
+output folder, with the same flat layout, so the same scan lists the archive and recovery
+still works after a session is put back. The session list does not descend into
+subfolders, which is all that keeps archived sessions out of it. The manifest moves last:
+a failure partway — a WAV held open by a player, a crash — leaves the session listed where
+it was, with files missing, and running the same operation again moves what is left.
+Nothing is ever overwritten, because `rename` on Windows replaces an existing destination
+silently, so every destination is checked before the first file moves. Deleting for good is
+only offered from the archive and only touches the archive folder.
 
 ## Two more things the live pass has to get right
 

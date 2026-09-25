@@ -394,6 +394,16 @@ mark {
   font-weight: 600;
 }
 
+button.danger {
+  border-color: var(--record);
+  color: var(--record);
+}
+
+button.danger:hover:not(:disabled) {
+  border-color: var(--record);
+  background: #e5484d22;
+}
+
 /* Sessions */
 
 .sessions-section {
@@ -441,6 +451,10 @@ mark {
   color: var(--muted);
 }
 
+.archive-button {
+  margin-left: auto;
+}
+
 .sessions {
   max-height: 220px;
   overflow-y: auto;
@@ -476,8 +490,28 @@ mark {
   cursor: default;
 }
 
+/* An archived row is not something to open. */
+.session.archived,
+.session.archived:hover {
+  border-color: var(--line);
+  cursor: default;
+}
+
 .session-when {
   font-variant-numeric: tabular-nums;
+}
+
+.session-name {
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-name-input {
+  width: 100%;
+  padding: 1px 6px;
+  font-weight: 600;
 }
 
 .session-tracks {
@@ -515,11 +549,11 @@ mark {
   color: #f0b562;
 }
 
-/* Format viewer */
+/* Dialogs */
 
-.format-dialog {
-  width: min(900px, 90vw);
-  height: min(80vh, 900px);
+.format-dialog,
+.confirm-dialog,
+.archive-dialog {
   padding: 0;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -529,11 +563,15 @@ mark {
   flex-direction: column;
 }
 
-.format-dialog[open] {
+.format-dialog[open],
+.confirm-dialog[open],
+.archive-dialog[open] {
   display: flex;
 }
 
-.format-dialog::backdrop {
+.format-dialog::backdrop,
+.confirm-dialog::backdrop,
+.archive-dialog::backdrop {
   background: #00000088;
 }
 
@@ -543,6 +581,92 @@ mark {
   justify-content: space-between;
   padding: 10px 14px;
   border-bottom: 1px solid var(--line);
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Context menu, shown on a right-click over a session row. */
+
+.context-menu {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-width: 140px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  box-shadow: 0 6px 20px #0008;
+}
+
+.context-menu[hidden] {
+  display: none;
+}
+
+.context-menu button {
+  border: none;
+  border-radius: 4px;
+  background: none;
+  text-align: left;
+  padding: 6px 10px;
+}
+
+.context-menu button:hover:not(:disabled),
+.context-menu button:focus-visible {
+  background: var(--panel);
+  outline: none;
+}
+
+/* Confirmation */
+
+.confirm-dialog {
+  width: min(420px, 90vw);
+}
+
+.confirm-dialog form {
+  padding: 18px;
+}
+
+.confirm-title {
+  margin: 0 0 6px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.confirm-body {
+  margin: 0 0 16px;
+  color: var(--muted);
+}
+
+/* Archive */
+
+.archive-dialog {
+  width: min(640px, 90vw);
+  max-height: 80vh;
+}
+
+.archive-hint {
+  margin: 10px 14px 0;
+}
+
+.archive-list {
+  max-height: none;
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 14px;
+}
+
+/* Format viewer */
+
+.format-dialog {
+  width: min(900px, 90vw);
+  height: min(80vh, 900px);
 }
 
 .format-tabs {

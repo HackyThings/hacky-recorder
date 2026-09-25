@@ -150,6 +150,7 @@ impl Session {
         let manifest = stream::SessionManifest {
             stem: stem.clone(),
             started_at: chrono::Local::now().to_rfc3339(),
+            name: None,
             tracks: manifest_tracks,
         };
         manifest.write(&config.output_dir)?;

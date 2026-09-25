@@ -39,6 +39,7 @@ crates/hacky-cli/      thin command line front end
 src-tauri/             the desktop app
   src/lib.rs           the commands the window calls
   src/config.rs        config.toml load/save
+  src/sessions.rs      the session list, session names, and the archive
 src/                   the window itself, TypeScript
   main.ts              all of the UI logic
   highlight.ts         syntax colouring for the format viewer

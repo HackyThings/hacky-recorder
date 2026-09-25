@@ -132,6 +132,8 @@ interface LoadedConfig {
 interface SessionInfo {
   stem: string;
   started_at: string;
+  /** The name it was given, or null: the row shows the start time then. */
+  name: string | null;
   tracks: { name: string; device_name: string }[];
   /** `<stem>.json` exists: the session can be opened and renamed. */
   has_transcript: boolean;
@@ -189,6 +191,18 @@ const els = {
   sessionsSection: document.getElementById("sessions-section") as HTMLDetailsElement,
   sessions: document.getElementById("sessions") as HTMLElement,
   sessionsCount: document.getElementById("sessions-count") as HTMLElement,
+  sessionMenu: document.getElementById("session-menu") as HTMLElement,
+  sessionRename: document.getElementById("session-rename") as HTMLButtonElement,
+  sessionDelete: document.getElementById("session-delete") as HTMLButtonElement,
+  confirmDialog: document.getElementById("confirm-dialog") as HTMLDialogElement,
+  confirmTitle: document.getElementById("confirm-title") as HTMLElement,
+  confirmBody: document.getElementById("confirm-body") as HTMLElement,
+  confirmCancel: document.getElementById("confirm-cancel") as HTMLButtonElement,
+  confirmOk: document.getElementById("confirm-ok") as HTMLButtonElement,
+  archiveOpen: document.getElementById("archive-open") as HTMLButtonElement,
+  archiveDialog: document.getElementById("archive-dialog") as HTMLDialogElement,
+  archiveList: document.getElementById("archive-list") as HTMLElement,
+  archiveClose: document.getElementById("archive-close") as HTMLButtonElement,
   formatDialog: document.getElementById("format-dialog") as HTMLDialogElement,
   formatTabs: Array.from(document.querySelectorAll<HTMLButtonElement>(".format-tab")),
   formatBody: document.getElementById("format-body") as HTMLElement,
@@ -208,10 +222,16 @@ let pollTimer: number | undefined;
 let transcriptLines: TranscriptLine[] = [];
 let transcribeAvailable = false;
 /** The session the transcript pane is showing: just recorded, or opened from the list. */
-let subject: { stem: string; outputDir: string } | undefined;
+let subject: { stem: string; outputDir: string; name?: string } | undefined;
 /** Whether the subject's WAVs are on disk, which is what a re-transcribe needs. */
 let subjectHasAudio = false;
 let sessions: SessionInfo[] = [];
+/** One rename, archive, restore or delete at a time; a second click waits its turn. */
+let sessionBusy = false;
+/** The row the context menu was opened over, while it is open. */
+let menuTarget: { info: SessionInfo; label: HTMLElement } | undefined;
+/** The folder the archive dialog was opened for, so every action in it targets the same one. */
+let archiveDir = "";
 let searchQuery = "";
 let formatShown: Format = "markdown";
 
@@ -787,7 +807,7 @@ async function showFormat(format: Format): Promise<void> {
     const text = await invoke<string>("render_transcript", {
       lines: transcriptLines,
       format,
-      title: subject?.stem ?? "transcript",
+      title: subjectTitle(),
     });
     // Two quick tab clicks send two renders; only the one for the tab now shown may
     // paint, whichever order they return in.
@@ -821,10 +841,12 @@ async function saveFormat(): Promise<void> {
   if (transcriptLines.length === 0) return;
   els.formatSave.disabled = true;
   try {
+    // The title is also the suggested file name, so a renamed session saves under its
+    // name; the backend makes it safe for a file name.
     const path = await invoke<string | null>("save_transcript_as", {
       lines: transcriptLines,
       format: formatShown,
-      title: subject?.stem ?? "transcript",
+      title: subjectTitle(),
     });
     // Null is the dialog being dismissed, which needs no comment.
     if (path === null) return;
@@ -839,6 +861,11 @@ async function saveFormat(): Promise<void> {
 
 /* Sessions ----------------------------------------------------------------------- */
 
+/** The folder the list is read from, as the box says, with the default filled in. */
+function outputDir(): string {
+  return els.outputDir.value.trim() || "recordings";
+}
+
 function sessionWhen(info: SessionInfo): string {
   const date = new Date(info.started_at);
   if (Number.isNaN(date.getTime())) return info.stem;
@@ -851,6 +878,63 @@ function sessionWhen(info: SessionInfo): string {
   });
 }
 
+/** What a row calls its session: the name it was given, or when it started. */
+function sessionLabel(info: SessionInfo): string {
+  return info.name ?? sessionWhen(info);
+}
+
+/**
+ * What the transcript pane's session is called wherever a person reads it: the
+ * Markdown heading, and the file name Save… suggests.
+ */
+function subjectTitle(): string {
+  return subject?.name ?? subject?.stem ?? "transcript";
+}
+
+/**
+ * One row of a session list. The label is returned separately so a rename can swap it
+ * for an input in place, and the badge strip so each list can add its own buttons. Only
+ * text goes in, never markup: a name is whatever was typed.
+ */
+function sessionRow(info: SessionInfo): {
+  row: HTMLElement;
+  label: HTMLElement;
+  badges: HTMLElement;
+} {
+  const row = document.createElement("div");
+  row.className = "session";
+
+  const label = document.createElement("div");
+  label.className = info.name ? "session-name" : "session-when";
+  label.textContent = sessionLabel(info);
+  row.title = info.name ? `${info.stem}\n${sessionWhen(info)}` : info.stem;
+
+  const trackNames = info.tracks.map((t) => t.name).join(", ");
+  const meta = document.createElement("div");
+  meta.className = "session-tracks";
+  // With a name on the first line, the time moves down beside the tracks.
+  meta.textContent = info.name ? `${sessionWhen(info)} · ${trackNames}` : trackNames;
+  meta.title = info.tracks.map((t) => `${t.name}: ${t.device_name}`).join("\n");
+
+  const badges = document.createElement("div");
+  badges.className = "session-badges";
+  row.append(label, meta, badges);
+  return { row, label, badges };
+}
+
+function sessionBadges(info: SessionInfo, badges: HTMLElement): void {
+  if (!info.needs_recovery && !info.wavs_present) {
+    badges.appendChild(badge("no audio", ""));
+  }
+  if (info.has_transcript) {
+    badges.appendChild(badge("transcript", "good"));
+  } else if (info.has_markdown) {
+    badges.appendChild(badge("markdown only", "warn"));
+  } else if (info.wavs_present) {
+    badges.appendChild(badge("not transcribed", "warn"));
+  }
+}
+
 function renderSessions(): void {
   els.sessions.innerHTML = "";
   els.sessionsCount.textContent = sessions.length === 0 ? "" : String(sessions.length);
@@ -861,22 +945,10 @@ function renderSessions(): void {
   }
 
   for (const info of sessions) {
-    const row = document.createElement("div");
-    row.className = "session";
+    const { row, label, badges } = sessionRow(info);
     if (subject?.stem === info.stem) row.classList.add("open");
     if (recording || transcribing) row.classList.add("disabled");
 
-    const when = document.createElement("div");
-    when.className = "session-when";
-    when.textContent = sessionWhen(info);
-
-    const names = document.createElement("div");
-    names.className = "session-tracks";
-    names.textContent = info.tracks.map((t) => t.name).join(", ");
-    names.title = info.tracks.map((t) => `${t.name}: ${t.device_name}`).join("\n");
-
-    const badges = document.createElement("div");
-    badges.className = "session-badges";
     if (info.needs_recovery) {
       const recover = document.createElement("button");
       recover.className = "small";
@@ -887,19 +959,11 @@ function renderSessions(): void {
         void recoverSession(info);
       });
       badges.appendChild(recover);
-    } else if (!info.wavs_present) {
-      badges.appendChild(badge("no audio", ""));
     }
-    if (info.has_transcript) {
-      badges.appendChild(badge("transcript", "good"));
-    } else if (info.has_markdown) {
-      badges.appendChild(badge("markdown only", "warn"));
-    } else if (info.wavs_present) {
-      badges.appendChild(badge("not transcribed", "warn"));
-    }
+    sessionBadges(info, badges);
 
-    row.append(when, names, badges);
     row.addEventListener("click", () => void openSession(info));
+    row.addEventListener("contextmenu", (event) => openSessionMenu(event, info, label));
     els.sessions.appendChild(row);
   }
 }
@@ -913,9 +977,7 @@ function badge(text: string, kind: string): HTMLElement {
 
 async function refreshSessions(): Promise<void> {
   try {
-    sessions = await invoke<SessionInfo[]>("list_sessions", {
-      outputDir: els.outputDir.value.trim() || "recordings",
-    });
+    sessions = await invoke<SessionInfo[]>("list_sessions", { outputDir: outputDir() });
   } catch (error) {
     sessions = [];
     console.warn("could not list sessions:", error);
@@ -932,25 +994,26 @@ async function openSession(info: SessionInfo): Promise<void> {
 
   try {
     const lines = await invoke<TranscriptLine[]>("open_session", {
-      outputDir: els.outputDir.value.trim() || "recordings",
+      outputDir: outputDir(),
       stem: info.stem,
     });
-    subject = { stem: info.stem, outputDir: els.outputDir.value.trim() || "recordings" };
+    subject = { stem: info.stem, outputDir: outputDir(), name: info.name ?? undefined };
     subjectHasAudio = info.wavs_present;
     transcriptLines = lines;
     searchQuery = "";
     els.search.value = "";
-    els.transcriptTitle.textContent = info.stem;
+    els.transcriptTitle.textContent = sessionLabel(info);
     renderTranscript();
     renderSessions();
+    const label = sessionLabel(info);
     if (info.has_transcript) {
-      setStatus(`opened ${info.stem}`);
+      setStatus(`opened ${label}`);
     } else if (info.has_markdown) {
       setStatus(
-        `opened ${info.stem}; its transcript is Markdown only, Re-transcribe to load it here`,
+        `opened ${label}; its transcript is Markdown only, Re-transcribe to load it here`,
       );
     } else {
-      setStatus(`opened ${info.stem}; no transcript yet, Re-transcribe will make one`);
+      setStatus(`opened ${label}; no transcript yet, Re-transcribe will make one`);
     }
   } catch (error) {
     setStatus(String(error), true);
@@ -959,16 +1022,234 @@ async function openSession(info: SessionInfo): Promise<void> {
 
 async function recoverSession(info: SessionInfo): Promise<void> {
   if (recording || transcribing) return;
-  setStatus(`recovering ${info.stem}…`);
+  setStatus(`recovering ${sessionLabel(info)}…`);
   try {
     const written = await invoke<string[]>("recover_session", {
-      outputDir: els.outputDir.value.trim() || "recordings",
+      outputDir: outputDir(),
       stem: info.stem,
     });
-    setStatus(`recovered ${written.length} track(s) for ${info.stem}`);
+    setStatus(`recovered ${written.length} track(s) for ${sessionLabel(info)}`);
   } catch (error) {
     setStatus(String(error), true);
   }
+  await refreshSessions();
+}
+
+/* Session menu, rename, delete ---------------------------------------------------- */
+
+/** Show Rename / Delete… for a row, at the pointer, kept inside the window. */
+function openSessionMenu(event: MouseEvent, info: SessionInfo, label: HTMLElement): void {
+  // The rename box keeps the browser's own menu: cut, copy, paste.
+  if (event.target instanceof HTMLInputElement) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (recording || transcribing || sessionBusy) return;
+
+  menuTarget = { info, label };
+  const menu = els.sessionMenu;
+  menu.hidden = false;
+  const { width, height } = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - width - 4))}px`;
+  menu.style.top = `${Math.max(0, Math.min(event.clientY, window.innerHeight - height - 4))}px`;
+  els.sessionRename.focus();
+}
+
+function closeSessionMenu(): void {
+  if (els.sessionMenu.hidden) return;
+  els.sessionMenu.hidden = true;
+  menuTarget = undefined;
+}
+
+/**
+ * Ask before something destructive. Resolves to whether the user said yes. The buttons
+ * close the dialog themselves through `method="dialog"`; Escape closes it too, leaving
+ * the return value as it was, which is why it is cleared first.
+ */
+function confirmAction(title: string, body: string, okLabel: string): Promise<boolean> {
+  els.confirmTitle.textContent = title;
+  els.confirmBody.textContent = body;
+  els.confirmOk.textContent = okLabel;
+  els.confirmDialog.returnValue = "";
+  return new Promise((resolve) => {
+    els.confirmDialog.addEventListener(
+      "close",
+      () => resolve(els.confirmDialog.returnValue === "ok"),
+      { once: true },
+    );
+    els.confirmDialog.showModal();
+    // Enter must never be the destructive answer.
+    els.confirmCancel.focus();
+  });
+}
+
+/** Turn a row's label into an input; Enter or blur applies, Escape abandons. */
+function startSessionRename(info: SessionInfo, label: HTMLElement): void {
+  if (recording || transcribing || sessionBusy) return;
+
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "session-name-input";
+  input.value = info.name ?? "";
+  input.placeholder = sessionWhen(info);
+  input.maxLength = 120;
+  input.spellcheck = false;
+  // The row opens on click; a click to place the caret must not.
+  input.addEventListener("click", (event) => event.stopPropagation());
+  label.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let done = false;
+  const finish = async (apply: boolean) => {
+    if (done) return;
+    done = true;
+    if (apply && input.value.trim() !== (info.name ?? "")) {
+      await renameSession(info, input.value);
+    }
+    await refreshSessions();
+  };
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") void finish(true);
+    if (event.key === "Escape") void finish(false);
+  });
+  input.addEventListener("blur", () => void finish(true));
+}
+
+async function renameSession(info: SessionInfo, raw: string): Promise<void> {
+  sessionBusy = true;
+  try {
+    const name = await invoke<string | null>("rename_session", {
+      outputDir: outputDir(),
+      stem: info.stem,
+      name: raw,
+    });
+    if (subject?.stem === info.stem) {
+      subject.name = name ?? undefined;
+      els.transcriptTitle.textContent = subject.name ?? subject.stem;
+    }
+    setStatus(name ? `renamed to ${name}` : "name cleared");
+  } catch (error) {
+    setStatus(String(error), true);
+  } finally {
+    sessionBusy = false;
+  }
+}
+
+/** Delete from the list, which is to say move into the archive. */
+async function archiveSession(info: SessionInfo): Promise<void> {
+  if (recording || transcribing || sessionBusy) return;
+  const label = sessionLabel(info);
+  const ok = await confirmAction(
+    `Delete "${label}"?`,
+    "It moves to the archive, where it can be restored or deleted for good.",
+    "Delete",
+  );
+  if (!ok) return;
+
+  sessionBusy = true;
+  try {
+    await invoke("archive_session", { outputDir: outputDir(), stem: info.stem });
+    if (subject?.stem === info.stem) {
+      // The backend has already let go of it; this is the window's half of a reset.
+      transcriptLines = [];
+      subject = undefined;
+      subjectHasAudio = false;
+      els.transcriptTitle.textContent = "";
+      renderTranscript();
+    }
+    setStatus(`archived ${label}`);
+  } catch (error) {
+    setStatus(String(error), true);
+  } finally {
+    sessionBusy = false;
+  }
+  await refreshSessions();
+}
+
+/* Archive ------------------------------------------------------------------------ */
+
+async function openArchive(): Promise<void> {
+  if (recording || transcribing) return;
+  archiveDir = outputDir();
+  els.archiveDialog.showModal();
+  await refreshArchive();
+}
+
+async function refreshArchive(): Promise<void> {
+  let archived: SessionInfo[] = [];
+  try {
+    archived = await invoke<SessionInfo[]>("list_archived_sessions", { outputDir: archiveDir });
+  } catch (error) {
+    setStatus(String(error), true);
+  }
+  renderArchive(archived);
+}
+
+/** Archived rows can be restored or deleted for good, and nothing else: no opening. */
+function renderArchive(archived: SessionInfo[]): void {
+  els.archiveList.innerHTML = "";
+  if (archived.length === 0) {
+    els.archiveList.innerHTML = '<p class="empty">Nothing archived.</p>';
+    return;
+  }
+
+  for (const info of archived) {
+    const { row, badges } = sessionRow(info);
+    row.classList.add("archived");
+    if (info.needs_recovery) badges.appendChild(badge("needs recovery", "warn"));
+    sessionBadges(info, badges);
+
+    const restore = document.createElement("button");
+    restore.className = "small";
+    restore.textContent = "Unarchive";
+    restore.title = "Put it back in the session list";
+    restore.addEventListener("click", () => void unarchiveSession(info));
+
+    const remove = document.createElement("button");
+    remove.className = "small danger";
+    remove.textContent = "Delete permanently";
+    remove.addEventListener("click", () => void deleteArchivedSession(info));
+
+    badges.append(restore, remove);
+    els.archiveList.appendChild(row);
+  }
+}
+
+async function unarchiveSession(info: SessionInfo): Promise<void> {
+  if (sessionBusy) return;
+  sessionBusy = true;
+  try {
+    await invoke("unarchive_session", { outputDir: archiveDir, stem: info.stem });
+    setStatus(`restored ${sessionLabel(info)}`);
+  } catch (error) {
+    setStatus(String(error), true);
+  } finally {
+    sessionBusy = false;
+  }
+  await refreshArchive();
+  await refreshSessions();
+}
+
+async function deleteArchivedSession(info: SessionInfo): Promise<void> {
+  if (sessionBusy) return;
+  const label = sessionLabel(info);
+  const ok = await confirmAction(
+    `Delete "${label}" permanently?`,
+    "Every file of this session is removed from disk. This cannot be undone.",
+    "Delete permanently",
+  );
+  if (!ok) return;
+
+  sessionBusy = true;
+  try {
+    await invoke("delete_archived_session", { outputDir: archiveDir, stem: info.stem });
+    setStatus(`deleted ${label}`);
+  } catch (error) {
+    setStatus(String(error), true);
+  } finally {
+    sessionBusy = false;
+  }
+  await refreshArchive();
   await refreshSessions();
 }
 
@@ -1086,6 +1367,7 @@ async function startRecording(): Promise<void> {
   els.pause.hidden = false;
   els.pause.textContent = "Pause";
   els.addTrack.disabled = true;
+  els.archiveOpen.disabled = true;
   els.live.disabled = true;
   els.outputDir.disabled = true;
   setStatus(els.live.checked ? "recording, live transcript on" : "recording");
@@ -1130,6 +1412,7 @@ async function stopRecording(): Promise<void> {
   els.record.classList.remove("recording", "paused");
   els.pause.hidden = true;
   els.addTrack.disabled = false;
+  els.archiveOpen.disabled = false;
   els.outputDir.disabled = false;
   // Not unconditionally: a build without transcription support disables this at startup,
   // and re-enabling it here let the user tick a box that makes the next Record fail after
@@ -1206,6 +1489,9 @@ async function retranscribe(): Promise<void> {
   if (transcribing || subject === undefined) return;
   transcribing = true;
   updateActionAvailability();
+  // The archive dialog would hide the progress bar and Cancel, and every action in it
+  // is refused while the pass runs anyway.
+  els.archiveOpen.disabled = true;
   renderSessions();
   setStatus("transcribing every track in full");
 
@@ -1234,6 +1520,7 @@ async function retranscribe(): Promise<void> {
     setStatus(String(error), true);
   } finally {
     transcribing = false;
+    els.archiveOpen.disabled = false;
     hideProgress();
     renderTranscript();
     await refreshSessions();
@@ -1314,7 +1601,43 @@ async function main(): Promise<void> {
     searchQuery = els.search.value.trim();
     renderTranscript();
   });
-  window.addEventListener("resize", () => tracks.forEach(drawWaveform));
+
+  // The Archive… button sits inside the <summary>; a click there would also fold the
+  // list, so the default is stopped.
+  els.archiveOpen.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void openArchive();
+  });
+  els.archiveClose.addEventListener("click", () => els.archiveDialog.close());
+  els.sessionRename.addEventListener("click", () => {
+    const target = menuTarget;
+    closeSessionMenu();
+    if (target) startSessionRename(target.info, target.label);
+  });
+  els.sessionDelete.addEventListener("click", () => {
+    const target = menuTarget;
+    closeSessionMenu();
+    if (target) void archiveSession(target.info);
+  });
+  // The menu goes away on anything that is not a click inside it: a click elsewhere,
+  // Escape, the list scrolling under it, the window moving or losing focus.
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!els.sessionMenu.contains(event.target as Node)) closeSessionMenu();
+    },
+    true,
+  );
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeSessionMenu();
+  });
+  document.addEventListener("scroll", closeSessionMenu, true);
+  window.addEventListener("blur", closeSessionMenu);
+  window.addEventListener("resize", () => {
+    closeSessionMenu();
+    tracks.forEach(drawWaveform);
+  });
 
   tracks.forEach(drawWaveform);
   renderTranscript();

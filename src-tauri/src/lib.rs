@@ -6,6 +6,7 @@
 //! this app cannot drift apart.
 
 mod config;
+mod sessions;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -229,30 +230,6 @@ pub struct BatchProgressEvent {
     pub track_count: usize,
 }
 
-/// One session found in the output folder.
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionInfo {
-    pub stem: String,
-    pub started_at: String,
-    pub tracks: Vec<SessionTrackInfo>,
-    /// `<stem>.json` exists, so the session can be opened without transcribing.
-    pub has_transcript: bool,
-    /// `<stem>.md` exists. Without the JSON — the command line writes Markdown alone by
-    /// default — the window cannot open or rename it, only re-transcribe it.
-    pub has_markdown: bool,
-    /// A raw stream file is still beside the manifest: the session did not stop cleanly
-    /// (or was kept on purpose) and the WAVs may be missing or short.
-    pub needs_recovery: bool,
-    /// Every track's WAV is present, so the session can be transcribed.
-    pub wavs_present: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct SessionTrackInfo {
-    pub name: String,
-    pub device_name: String,
-}
-
 /// What the batch pass works on: a session's tracks by name and WAV file.
 ///
 /// No samples. The WAV was written seconds ago, is already at the target rate, and the
@@ -262,6 +239,8 @@ pub struct SessionTrackInfo {
 #[derive(Debug, Clone)]
 struct BatchSubject {
     stem: String,
+    /// The name the user gave the session, if any. See [`SessionManifest::name`].
+    name: Option<String>,
     output_dir: PathBuf,
     tracks: Vec<SubjectTrack>,
 }
@@ -276,6 +255,7 @@ impl BatchSubject {
     fn from_manifest(manifest: &SessionManifest, output_dir: &Path) -> Self {
         Self {
             stem: manifest.stem.clone(),
+            name: manifest.name.clone(),
             output_dir: output_dir.to_path_buf(),
             tracks: manifest
                 .tracks
@@ -292,6 +272,12 @@ impl BatchSubject {
 
     fn transcript_path(&self) -> PathBuf {
         self.output_dir.join(&self.stem).with_extension("json")
+    }
+
+    /// What to call the session in anything a person reads: the name it was given, or
+    /// the stem when it has none.
+    fn title(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.stem)
     }
 }
 
@@ -310,6 +296,19 @@ pub struct AppState {
     /// cannot be blocked by the pass it is cancelling.
     #[cfg_attr(not(feature = "transcribe"), allow(dead_code))]
     cancel_batch: AtomicBool,
+    /// True while a batch pass is running, so the session commands can refuse to move or
+    /// rewrite files the pass is about to write to. The `batch` lock cannot serve: the
+    /// warm-up after every stop holds it for seconds while touching no session files.
+    transcribing: AtomicBool,
+}
+
+/// Clears [`AppState::transcribing`] when the pass returns, whichever way it returns.
+struct TranscribingGuard<'a>(&'a AtomicBool);
+
+impl Drop for TranscribingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The batch model, held between passes.
@@ -629,6 +628,7 @@ fn stop_session(
     // here: the WAVs are what the pass reads.
     *state.subject.lock().map_err(|_| "state is poisoned")? = Some(BatchSubject {
         stem: summary.stem,
+        name: None,
         output_dir: summary.output_dir,
         tracks: summary
             .tracks
@@ -737,6 +737,8 @@ fn transcribe_last(
         .map_err(|_| "state is poisoned")?
         .clone()
         .ok_or("nothing has been recorded or opened yet")?;
+    state.transcribing.store(true, Ordering::Relaxed);
+    let _running = TranscribingGuard(&state.transcribing);
     run_batch_pass(&state, &subject, &model, &formats, &on_progress)
 }
 
@@ -820,7 +822,7 @@ fn write_transcript_files(
     for format in wanted {
         let path = stem_path.with_extension(format.extension());
         let body = match legend {
-            Some(legend) => format.render_entries(entries, &subject.stem, legend),
+            Some(legend) => format.render_entries(entries, subject.title(), legend),
             // No pass ran, so nothing claims one did: the plain list of lines.
             None => {
                 let speech: Vec<LabeledSegment> = entries
@@ -830,7 +832,7 @@ fn write_transcript_files(
                         Entry::Event(_) => None,
                     })
                     .collect();
-                format.render(&speech, &subject.stem)
+                format.render(&speech, subject.title())
             }
         }
         .map_err(|e| e.to_string())?;
@@ -1112,71 +1114,6 @@ fn format_label(format: TranscriptFormat) -> &'static str {
     }
 }
 
-/// Every session in the output folder, newest first.
-///
-/// A session is a manifest. It is written before any audio exists and never removed, so
-/// it is the one file every session has, whatever else happened to it.
-#[tauri::command]
-fn list_sessions(output_dir: String) -> Result<Vec<SessionInfo>, String> {
-    let dir = PathBuf::from(output_dir);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        // A folder that does not exist yet has no sessions; that is not an error.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("could not read {}: {error}", dir.display())),
-    };
-
-    let mut sessions = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        // Suffix, not extension: the transcript is `<stem>.json` too.
-        if !name.ends_with(stream::MANIFEST_SUFFIX) {
-            continue;
-        }
-        let manifest = match SessionManifest::read(&path) {
-            Ok(manifest) => manifest,
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "skipping unreadable manifest");
-                continue;
-            }
-        };
-
-        let subject = BatchSubject::from_manifest(&manifest, &dir);
-        sessions.push(SessionInfo {
-            has_transcript: subject.transcript_path().exists(),
-            has_markdown: subject.transcript_path().with_extension("md").exists(),
-            needs_recovery: manifest
-                .tracks
-                .iter()
-                .any(|track| dir.join(&track.raw_file).exists()),
-            wavs_present: !subject.tracks.is_empty()
-                && subject.tracks.iter().all(|track| track.wav_path.exists()),
-            tracks: manifest
-                .tracks
-                .iter()
-                .map(|track| SessionTrackInfo {
-                    name: track.name.clone(),
-                    device_name: track.device_name.clone(),
-                })
-                .collect(),
-            stem: manifest.stem,
-            started_at: manifest.started_at,
-        });
-    }
-
-    // Newest first by the manifest's own clock; the stem breaks ties and orders any
-    // manifest with an unreadable time.
-    sessions.sort_by(|a, b| {
-        b.started_at
-            .cmp(&a.started_at)
-            .then_with(|| b.stem.cmp(&a.stem))
-    });
-    Ok(sessions)
-}
-
 /// Make a past session the subject of the transcript pane. Returns its transcript if it
 /// has one; an empty list otherwise, in which case Re-transcribe produces it.
 #[tauri::command]
@@ -1193,6 +1130,7 @@ fn open_session(
     {
         return Err("stop the recording before opening another session".into());
     }
+    sessions::validate_stem(&stem)?;
 
     let dir = PathBuf::from(output_dir);
     let manifest = SessionManifest::read(&SessionManifest::path_for(&dir, &stem))
@@ -1219,6 +1157,7 @@ fn open_session(
 /// it left behind. Returns the WAVs written.
 #[tauri::command(async)]
 fn recover_session(output_dir: String, stem: String) -> Result<Vec<String>, String> {
+    sessions::validate_stem(&stem)?;
     let dir = Path::new(&output_dir);
     let manifest_path = SessionManifest::path_for(dir, &stem);
     let written = stream::recover(&manifest_path).map_err(|e| e.to_string())?;
@@ -1367,10 +1306,15 @@ pub fn run() {
             reset_transcript,
             render_transcript,
             save_transcript_as,
-            list_sessions,
             open_session,
             recover_session,
             rename_speaker,
+            sessions::list_sessions,
+            sessions::list_archived_sessions,
+            sessions::rename_session,
+            sessions::archive_session,
+            sessions::unarchive_session,
+            sessions::delete_archived_session,
             config::load_config,
             config::save_config,
         ])
@@ -1477,6 +1421,20 @@ mod tests {
         assert_eq!(suggested_file_name("what? *", "md"), "what_ _.md");
         assert_eq!(suggested_file_name("   ", "json"), "transcript.json");
         assert_eq!(suggested_file_name("", "json"), "transcript.json");
+    }
+
+    #[test]
+    fn a_session_is_titled_by_its_name_or_else_its_stem() {
+        let mut subject = BatchSubject {
+            stem: "session_2026-01-02_030405".into(),
+            name: None,
+            output_dir: PathBuf::from("recordings"),
+            tracks: Vec::new(),
+        };
+        assert_eq!(subject.title(), "session_2026-01-02_030405");
+
+        subject.name = Some("Alpha".into());
+        assert_eq!(subject.title(), "Alpha");
     }
 
     /// A directory that exists, to point the dialog at.

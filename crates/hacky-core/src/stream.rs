@@ -126,6 +126,12 @@ impl SampleSink for RawTrackWriter {
 pub struct SessionManifest {
     pub stem: String,
     pub started_at: String,
+    /// What the user called the session, if they renamed it. Kept here rather than in
+    /// the app's config because it has to travel with the files: into an archive folder
+    /// and back out again. Absent from every manifest written before it existed, and not
+    /// written while unset, so those manifests parse unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub tracks: Vec<TrackManifest>,
 }
 
@@ -354,6 +360,7 @@ mod tests {
         let manifest = SessionManifest {
             stem: "session".into(),
             started_at: "2026-01-01T00:00:00".into(),
+            name: None,
             tracks: vec![TrackManifest {
                 name: "Track A".into(),
                 device_name: "test".into(),
@@ -367,6 +374,61 @@ mod tests {
         let produced = recover(&manifest_path).unwrap();
         assert_eq!(produced.len(), 1);
         assert!(produced[0].exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every manifest written before sessions could be named lacks the field. They must
+    /// keep loading, or every old session vanishes from the list at once.
+    #[test]
+    fn a_manifest_written_before_names_existed_still_parses() {
+        let dir = temp_dir("unnamed-manifest");
+        let path = dir.join("session_2026-01-01_000000.session.json");
+        fs::write(
+            &path,
+            r#"{
+  "stem": "session_2026-01-01_000000",
+  "started_at": "2026-01-01T00:00:00",
+  "tracks": [
+    {
+      "name": "A",
+      "device_name": "test",
+      "sample_rate": 16000,
+      "raw_file": "session_2026-01-01_000000_A.f32",
+      "format": "f32le-mono"
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        let manifest = SessionManifest::read(&path).unwrap();
+        assert_eq!(manifest.name, None);
+        assert_eq!(manifest.tracks.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_round_trips_and_an_absent_one_is_not_written() {
+        let dir = temp_dir("named-manifest");
+        let mut manifest = SessionManifest {
+            stem: "session_2026-01-01_000000".into(),
+            started_at: "2026-01-01T00:00:00".into(),
+            name: Some("Alpha".into()),
+            tracks: Vec::new(),
+        };
+
+        let path = manifest.write(&dir).unwrap();
+        assert_eq!(
+            SessionManifest::read(&path).unwrap().name.as_deref(),
+            Some("Alpha")
+        );
+
+        manifest.name = None;
+        let path = manifest.write(&dir).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"name\""));
+        assert_eq!(SessionManifest::read(&path).unwrap().name, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

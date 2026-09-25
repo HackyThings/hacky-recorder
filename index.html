@@ -41,6 +41,13 @@
           <summary>
             <span class="pane-title">Sessions</span>
             <span id="sessions-count" class="sessions-count"></span>
+            <button
+              id="archive-open"
+              class="small archive-button"
+              title="Sessions you deleted. Restore them, or remove them for good."
+            >
+              Archive…
+            </button>
           </summary>
           <div id="sessions" class="sessions">
             <p class="empty">No sessions in this folder yet.</p>
@@ -94,6 +101,38 @@
         </div>
       </div>
       <pre id="format-body" class="format-body"></pre>
+    </dialog>
+
+    <div id="session-menu" class="context-menu" role="menu" hidden>
+      <button id="session-rename" role="menuitem">Rename</button>
+      <button id="session-delete" role="menuitem">Delete…</button>
+    </div>
+
+    <dialog id="confirm-dialog" class="confirm-dialog">
+      <form method="dialog">
+        <p id="confirm-title" class="confirm-title"></p>
+        <p id="confirm-body" class="confirm-body"></p>
+        <div class="dialog-actions">
+          <button id="confirm-cancel" value="cancel">Cancel</button>
+          <button id="confirm-ok" value="ok" class="danger">Delete</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="archive-dialog" class="archive-dialog">
+      <div class="dialog-head">
+        <span class="pane-title">Archive</span>
+        <div class="pane-actions">
+          <button id="archive-close">Close</button>
+        </div>
+      </div>
+      <p class="hint archive-hint">
+        Deleted sessions stay on disk under <code>archive/</code> in the output folder until
+        they are deleted here.
+      </p>
+      <div id="archive-list" class="sessions archive-list">
+        <p class="empty">Nothing archived.</p>
+      </div>
     </dialog>
 
     <template id="track-template">
